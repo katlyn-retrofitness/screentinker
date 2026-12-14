@@ -27,7 +27,8 @@ const plain = (v) => JSON.parse(JSON.stringify(v));   // objects made in the vm 
 const tStub = (k, v) => (v ? `${k}:${JSON.stringify(v)}` : k);
 
 const add = load('components/library/add-content.js', ['youtubeId', 'liveKind', 'detectMediaType', 'treeOrder', 'UPLOAD_ACCEPT'], { t: tStub, esc: String });
-const meta = load('components/library/content-meta.js', ['typeOf', 'statusOf', 'usageText', 'thumbOf', 'durationOf', 'dimensionsOf', 'formatDuration', 'formatSize', 'sourceOf', 'isStoredFile', 'isHeic'], { t: tStub });
+const tnStub = (k, n, v) => `${k}#${n}:${JSON.stringify(v || {})}`;
+const meta = load('components/library/content-meta.js', ['typeOf', 'statusOf', 'usageText', 'thumbOf', 'durationOf', 'dimensionsOf', 'formatDuration', 'formatSize', 'sourceOf', 'isStoredFile', 'isHeic', 'convertedCodecHint', 'playlistChoices'], { t: tStub, tn: tnStub });
 const inspectorDetails = load('components/library/inspector.js', ['detailsFor'], {
   t: tStub, ...meta, creditLine: () => '',
 });
@@ -187,7 +188,7 @@ test('upload queue: a failed file is that file’s problem — the rest still up
   const calls = [];
   const { document } = fakeDom();
   const q = load('components/library/upload-queue.js', ['enqueue', 'onUploaded', 'activeCount', 'setPdfImporter'], {
-    document, t: tStub, esc: String, setTimeout, clearTimeout, AbortController, isHeic: meta.isHeic,
+    document, t: tStub, esc: String, setTimeout, clearTimeout, AbortController, isHeic: meta.isHeic, convertedCodecHint: meta.convertedCodecHint,
     isPdf: (f) => /\.pdf$/.test(f.name),
     confirmDialog: async () => true,
     uploadFileResumable: async (file, o) => {
@@ -238,7 +239,7 @@ test('upload queue: a HEIC upload succeeds, says it will not play on most screen
   const { document, byId } = fakeDom();
   const timers = [];
   const q = load('components/library/upload-queue.js', ['enqueue', 'onUploaded', 'activeCount'], {
-    document, t: tStub, esc: String, clearTimeout, AbortController, isHeic: meta.isHeic,
+    document, t: tStub, esc: String, clearTimeout, AbortController, isHeic: meta.isHeic, convertedCodecHint: meta.convertedCodecHint,
     setTimeout: (fn, ms) => { timers.push(ms); return 0; },
     isPdf: () => false, confirmDialog: async () => true,
     uploadFileResumable: async (file, o) => {
@@ -262,6 +263,8 @@ test('HEIC: the library card, table row, inspector and playlist rows all say so,
   assert.match(lib, /const heicTag = \(c\) => \(isHeic\(c\) \? `<span class="lib-warn-tag" title="\$\{esc\(t\('library\.heic\.hint'\)\)\}">\$\{esc\(t\('library\.heic\.badge'\)\)\}<\/span>` : ''\);/);
   const cards = lib.slice(lib.indexOf('function gridHtml()'), lib.indexOf('function wireResults('));
   assert.equal((cards.match(/\$\{heicTag\(c\)\}/g) || []).length, 2, 'grid card and table row');
+  // QA pass 9: the same two places say when a video plays only as the server's H.264 copy.
+  assert.equal((cards.match(/\$\{heicTag\(c\)\}\$\{codecTag\(c\)\}/g) || []).length, 2, 'grid card and table row: codec tag');
   assert.match(lib, /!skippedIds\.has\(c\.id\) && isHeic\(c\)\)\) showToast\(t\('library\.heic\.playlist_added'\)/, 'adding one to a playlist warns, unless it was skipped');
   assert.match(read('components/library/inspector.js'), /\$\{isHeic\(c\) \? `<p class="lib-field-help lib-heic-note">\$\{esc\(t\('library\.heic\.hint'\)\)\}<\/p>` : ''\}/);
   assert.match(read('views/playlists.js'), /isHeic\(item\) \? `<span [^`]*title="\$\{esc\(t\('library\.heic\.hint'\)\)\}">\$\{esc\(t\('library\.heic\.badge'\)\)\}<\/span>`/);
@@ -321,4 +324,32 @@ test('hold stays: the playlist editor adds it as a step, reusing one hold row pe
   assert.match(pl, /id="addHoldBtn"/);
   assert.match(pl, /rows\.find\(\(c\) => c\.remote_url === `hold:\/\/\$\{mode\}`\)/);
   assert.match(pl, /api\.addPlaylistItem\(playlistId, \{ content_id: hold\.id, duration_sec: secs \}\)/);
+});
+
+/*
+ * hands-2: after onboarding, "Add to playlist" said there was no playlist, though the screens were
+ * playing one: the auto-generated "<Screen> playlist" was filtered out.
+ */
+test('Add to playlist offers the playlists screens play, auto-generated ones included, labelled with their screens', () => {
+  const list = plain(meta.playlistChoices([
+    { id: 'p-zebra', name: 'Zebra', display_count: 0 },
+    { id: 'p-auto', name: 'Lobby browser playlist', is_auto_generated: 1, display_count: 2 },
+    { id: 'p-sched', name: 'Scheduled: promo', is_auto_generated: 1, display_count: 0 },
+    { id: 'p-smart', name: 'Smart', smart_rules: '{"tags":["x"]}', display_count: 3 },
+    { id: 'p-alpha', name: 'alpha', display_count: 1 },
+  ]));
+  assert.deepEqual(list.map((p) => p.id), ['p-alpha', 'p-auto', 'p-zebra'], 'on-screen playlists first, then by name; smart and unplayed generated ones left out');
+  assert.equal(list.find((p) => p.id === 'p-auto').label, 'library.playlist.label_screens#2:{"name":"Lobby browser playlist"}');
+  assert.equal(list.find((p) => p.id === 'p-zebra').label, 'Zebra', 'a playlist no screen plays is just its name');
+  assert.deepEqual(plain(meta.playlistChoices(null)), []);
+
+  const src = read('views/content-library.js');
+  const fn = src.slice(src.indexOf('async function playlistDialog'), src.indexOf('/* ================================ folders'));
+  assert.ok(fn.includes('playlistChoices(playlists)'), 'the dialog uses the shared helper');
+  assert.ok(!/is_auto_generated/.test(fn), 'and no longer filters generated playlists itself');
+  assert.match(fn, /\$\{esc\(p\.label\)\}/, 'the label is escaped');
+  assert.match(fn, /tn\('library\.playlist\.shared_note', pl\.screens\)/, 'choosing a playlist says how many screens it changes');
+  for (const k of ['label_screens_one', 'label_screens_other', 'shared_note_one', 'shared_note_other']) {
+    assert.ok(read('i18n/en.js').includes(`'library.playlist.${k}'`), k);
+  }
 });

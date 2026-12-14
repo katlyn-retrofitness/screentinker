@@ -110,10 +110,13 @@ test('e2e: a session rotating IPv4 addresses is locked out by the account bucket
     const r = await pair(u.jwt, missCode(i), `198.51.100.${20 + i}`);
     assert.equal(r.status, 404, `guess ${i + 1}: ${JSON.stringify(r.body)}`);
   }
-  // A real code from yet another address: refused by the LOCKOUT (not the per-network 5/min limiter).
+  // A real code from yet another address: refused by the LOCKOUT (not the per-network per-minute limiter).
   const locked = await pair(u.jwt, seedDevice(), '198.51.100.99');
   assert.equal(locked.status, 429);
-  assert.match(locked.body.error, /failed pairing attempts/i);
+  // QA verify6-2: the lockout says how long it lasts (code, retry_after, Retry-After, words).
+  assert.equal(locked.body.code, 'PAIR_RATE_LIMITED');
+  assert.ok(locked.body.retry_after > 60 && locked.body.retry_after <= lk.LOCKOUT_MS / 1000, String(locked.body.retry_after));
+  assert.match(locked.body.error, new RegExp(`Wait ${locked.body.retry_after} seconds, then try again`));
 
   // A different account on a different address is not affected.
   const other = await register();
@@ -134,4 +137,21 @@ test('e2e: addresses inside one IPv6 /64 share a budget, across accounts', async
   assert.equal(r.status, 429, JSON.stringify(r.body));
   // ... and from the next /64 over it pairs.
   assert.equal((await pair(c.jwt, seedDevice(), '2001:db8:42:2::1')).status, 200);
+});
+
+test('e2e (QA pass 5, pass 6): a classroom of screens pairs in a row; past 20 a minute the limit says how long to wait', async () => {
+  const u = await register();
+  const ip = '203.0.113.77';
+  // QA pass 6: 12 screens in a row from one network all pair (the limit was 5 a minute).
+  for (let i = 0; i < 12; i++) assert.equal((await pair(u.jwt, seedDevice(), ip)).status, 200, `screen ${i + 1}`);
+  // Requests that are not guesses (no code) fill the rest of the minute without tripping the lockout.
+  for (let i = 12; i < 20; i++) assert.equal((await jfetch('/api/provision/pair', post(u.jwt, {}, ip))).status, 400);
+  const res = await fetch(BASE + '/api/provision/pair', post(u.jwt, { pairing_code: '000009', name: 'x' }, ip));
+  assert.equal(res.status, 429);
+  const retry = Number(res.headers.get('retry-after'));
+  assert.ok(retry >= 1 && retry <= 60, 'Retry-After in seconds: ' + res.headers.get('retry-after'));
+  const body = await res.json();
+  assert.equal(body.code, 'PAIR_RATE_LIMITED');
+  assert.equal(body.retry_after, retry);
+  assert.match(body.error, new RegExp(`Wait ${retry} seconds`));
 });

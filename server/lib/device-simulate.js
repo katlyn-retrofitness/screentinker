@@ -156,16 +156,18 @@ function resolveFromInputs(r, sched = { playlist_id: null, layout_id: null }) {
   if (r.playlist_source === 'none' && sp == null) playlist_id = null;
   else {
     playlist_id = sp
-      ?? (r.playlist_source === 'device' ? (r.playlist_id ?? null) : null)
-      ?? r.wall_playlist_id ?? r.group_playlist_id ?? r.playlist_id ?? null;
+      ?? (r.playlist_source === 'device' && r.wall_id == null ? (r.playlist_id ?? null) : null)
+      ?? r.wall_playlist_id ?? r.group_playlist_id ?? (r.wall_id == null ? r.playlist_id : null) ?? null;
   }
   let source;
   if (sp != null) source = 'schedule';
   else if (r.playlist_source === 'none') source = null;
-  else if (r.playlist_source === 'device' && r.playlist_id != null) source = 'device';
+  // A wall panel plays the wall: its own playlist is not consulted while it is a member (the
+  // view's WALL_PANEL rule, lib/playlist-resolver-sql.js).
+  else if (r.playlist_source === 'device' && r.playlist_id != null && r.wall_id == null) source = 'device';
   else if (r.wall_playlist_id != null) source = 'wall';
   else if (r.group_playlist_id != null) source = 'group';
-  else if (r.playlist_id != null) source = 'device';
+  else if (r.playlist_id != null && r.wall_id == null) source = 'device';
   else source = null;
   // Schedule's layout > the playlist's own (not on a wall member) > the device's.
   const playlistLayout = r.wall_id == null && playlist_id != null && typeof r.playlistLayout === 'function'
@@ -180,9 +182,11 @@ function resolveFromInputs(r, sched = { playlist_id: null, layout_id: null }) {
  * itself always comes from scheduler.isScheduleActiveAt (the tick's function); this only names the
  * first gate that failed, in the same order that function tests them.
  */
-function scheduleReason(s, L) {
+function scheduleReason(s, L, ms) {
   const S = scheduler();
-  if (S.isScheduleActiveAt(s, L)) return 'active';
+  if (S.isScheduleActiveAt(s, L, ms)) return 'active';
+  // A schedule pinned to its own zone is explained on that zone's clock, as it is judged.
+  L = S.scheduleLocalParts(s, L, ms);
   const nowStamp = stampOf(L);
   const startStamp = String(s.start_time).slice(0, 16);
   const endStamp = String(s.end_time).slice(0, 16);
@@ -329,7 +333,7 @@ function stateAt(ctx, ms) {
   const LS = ctx.scheduleClock(ms);
   const S = scheduler();
   let active = null;
-  for (const s of ctx.schedules) if (S.isScheduleActiveAt(s, LS)) { active = s; break; }
+  for (const s of ctx.schedules) if (S.isScheduleActiveAt(s, LS, ms)) { active = s; break; }
   const sched = active ? { playlist_id: active.playlist_id || null, layout_id: active.layout_id || null } : { playlist_id: null, layout_id: null };
   const entry = payloadFor(ctx, sched);
   const LI = ctx.itemClock(ms);
@@ -430,9 +434,16 @@ function campaignInfo(ctx, entry, LI) {
   }
   const pid = entry.resolved && entry.resolved.playlist_id;
   if (!pid) return null;
-  let has = false;
-  try { has = !!(ctx.db.prepare('SELECT published_campaign FROM playlists WHERE id = ?').get(pid) || {}).published_campaign; } catch (_) { has = false; }
-  return has ? { fallback: true, steps: [] } : null;
+  let raw = null;
+  try { raw = (ctx.db.prepare('SELECT published_campaign FROM playlists WHERE id = ?').get(pid) || {}).published_campaign || null; } catch (_) { raw = null; }
+  if (!raw) return null;
+  // One layout and nothing else: an older player plays it as a plain layout with every zone
+  // (lib/campaign.js singleLayoutStep, ws/deviceSocket.js), not the simplified version.
+  let one = null;
+  try { one = require('./campaign').singleLayoutStep(JSON.parse(raw)); } catch (_) { one = null; }
+  const layout = entry.payload && entry.payload.layout;
+  if (one && layout && layout.id === one.layout_id) return { fallback: false, zone_list: true, steps: [] };
+  return { fallback: true, steps: [] };
 }
 
 function liveNow(deviceId) {
@@ -479,7 +490,7 @@ function simulate(deviceId, atMs, opts = {}) {
     // A head office mandate sits above every schedule (the view's top tier): a schedule that is
     // live underneath one is reported as overruled, not as the winner.
     state: st.active && st.active.id === s.id ? (resolved.source === 'corporate' ? 'mandate_overrides' : 'won')
-      : (scheduler().isScheduleActiveAt(s, LS) ? 'outranked' : scheduleReason(s, LS)),
+      : (scheduler().isScheduleActiveAt(s, LS, atMs) ? 'outranked' : scheduleReason(s, LS, atMs)),
   }));
 
   const items = entry.items.map((it, i) => {
@@ -652,6 +663,9 @@ function timeline(deviceId, fromMs, toMs, opts = {}) {
   const expiries = new Set();
   for (const e of ctx.payloads.values()) for (const v of e.expiry.values()) if (v > start && v < end) expiries.add(Math.ceil(v / MINUTE) * MINUTE);
   const clocks = [ctx.scheduleClock, ctx.itemClock, ctx.powerClock];
+  // A schedule pinned to its own zone flips on THAT zone's minutes (and offset changes).
+  const { pinnedScheduleTz } = require('./device-timezone');
+  for (const z of new Set(ctx.schedules.map(pinnedScheduleTz).filter(Boolean))) clocks.push(scheduler().pinnedClock(z));
 
   const segments = [];
   let cur = null, curSig = null;

@@ -4,6 +4,7 @@
 
 import { esc } from '../utils.js';
 import { t } from '../i18n.js';
+import { confirmDialog } from './library/dialog.js';
 
 // ⚠️ Images come from the widget IMAGE picker in views/widgets.js (resolves to a URL), NOT the
 // playlist "+ Add Content" picker in components/content-picker.js (returns {modal, close} at once
@@ -95,7 +96,9 @@ function paint(host) {
           field(t('menu.text_size'), `<select class="input" data-k="font_scale">${[0.8, 0.9, 1, 1.15, 1.3, 1.5].map((n) => `<option value="${n}" ${Number(s.font_scale) === n ? 'selected' : ''}>${Math.round(n * 100)}%</option>`).join('')}</select>`))}
     ${row(field(t('menu.currency'), `<input class="input" data-k="currency" value="${esc(s.currency)}" style="max-width:90px">`),
           field(t('menu.decimals'), `<select class="input" data-k="decimals">${[0, 1, 2, 3].map((n) => `<option value="${n}" ${Number(s.decimals) === n ? 'selected' : ''}>${n}</option>`).join('')}</select>`),
-          field(t('menu.price_labels'), `<input class="input" data-k="price_labels" value="${esc((s.price_labels || []).join(', '))}" placeholder="${esc(t('menu.price_labels_ph'))}">`, t('menu.price_labels_hint')))}
+          field(t('menu.price_labels'), `<input class="input" data-k="price_labels" value="${esc((s.price_labels || []).join(', '))}" placeholder="${esc(t('menu.price_labels_ph'))}">`, t('menu.price_labels_hint')),
+          // QA pass 7: empty = each screen's language decides the separators (1,299.99 or 1 299,99).
+          field(t('menu.number_locale'), `<input class="input" data-k="number_locale" value="${esc(s.number_locale || '')}" placeholder="fr-FR" maxlength="35" style="max-width:110px">`, t('menu.number_locale_hint')))}
     <div style="display:flex;gap:16px;flex-wrap:wrap;font-size:13px;margin:4px 0 12px">
       <label><input type="checkbox" data-k="currency_after" ${s.currency_after ? 'checked' : ''}> ${esc(t('menu.currency_after'))}</label>
       <label><input type="checkbox" data-k="show_images" ${s.show_images ? 'checked' : ''}> ${esc(t('menu.show_images'))}</label>
@@ -215,8 +218,8 @@ function wire(host) {
     secEl.querySelectorAll('[data-s]').forEach((el) => el.addEventListener('input', () => { sec[el.dataset.s] = el.value; }));
     secEl.querySelector('[data-act="sec-up"]').addEventListener('click', () => { move(state.sections, si, -1); paint(host); });
     secEl.querySelector('[data-act="sec-down"]').addEventListener('click', () => { move(state.sections, si, 1); paint(host); });
-    secEl.querySelector('[data-act="sec-del"]').addEventListener('click', () => {
-      if (sec.items.length && !confirm(t('menu.confirm_delete_section', { name: sec.name || '' }))) return;
+    secEl.querySelector('[data-act="sec-del"]').addEventListener('click', async () => {
+      if (sec.items.length && !(await confirmDialog({ message: t('menu.confirm_delete_section', { name: sec.name || '' }), danger: true }))) return;
       state.sections.splice(si, 1); paint(host);
     });
     secEl.querySelector('[data-act="add-item"]').addEventListener('click', () => { sec.items.push(item('', '')); sec.items[sec.items.length - 1].prices = []; paint(host); });
@@ -233,7 +236,7 @@ function wire(host) {
       itEl.querySelector('[data-act="it-down"]').addEventListener('click', () => { move(sec.items, ii, 1); paint(host); });
       itEl.querySelector('[data-act="it-del"]').addEventListener('click', () => { sec.items.splice(ii, 1); paint(host); });
       itEl.querySelector('[data-act="it-img"]').addEventListener('click', async () => {
-        if (it.image_url && confirm(t('menu.remove_photo'))) { it.image_url = ''; paint(host); return; }
+        if (it.image_url && (await confirmDialog({ message: t('menu.remove_photo'), danger: true }))) { it.image_url = ''; paint(host); return; }
         const url = await pickImage(t('menu.item_photo'));
         if (url) { it.image_url = url; paint(host); }
       });

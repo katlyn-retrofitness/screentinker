@@ -21,7 +21,7 @@ const yaml = require('js-yaml');
 // tree created and migrated, the developer's own database. Point it at a scratch directory first.
 process.env.DATA_DIR = process.env.DATA_DIR
   || fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'st-openapi-contract-'));
-const { PUBLIC_ROUTERS, JWT_ONLY_ROUTERS } = require('../config/api-surface');
+const { PUBLIC_ROUTERS, JWT_ONLY_ROUTERS, AGENCY_ROUTERS } = require('../config/api-surface');
 const { ALLOWED_COMMANDS } = require('../lib/device-command');
 
 const spec = yaml.load(fs.readFileSync(path.join(__dirname, '..', '..', 'docs', 'openapi.yaml'), 'utf8'));
@@ -29,6 +29,7 @@ const METHODS = ['get', 'post', 'put', 'delete', 'patch', 'head'];
 // Spec paths are written without the /api prefix (servers: [{ url: /api }]).
 const PUBLIC_PREFIXES = PUBLIC_ROUTERS.map(r => r.path.replace(/^\/api/, ''));
 const JWT_ONLY_PREFIXES = JWT_ONLY_ROUTERS.map(r => r.path.replace(/^\/api/, ''));
+const AGENCY_PREFIXES = AGENCY_ROUTERS.map(r => r.path.replace(/^\/api/, ''));
 const underPrefix = (p, prefixes) => prefixes.some(pre => p === pre || p.startsWith(pre + '/'));
 
 test('openapi: every operation x-required-scope matches the method-based enforcement', () => {
@@ -39,6 +40,11 @@ test('openapi: every operation x-required-scope matches the method-based enforce
     for (const [m, op] of Object.entries(ops)) {
       if (!METHODS.includes(m) || !op || typeof op !== 'object') continue;
       if (Array.isArray(op.security) && op.security.length === 0) continue; // unauthenticated render
+      // The agency surface (AGENCY_ROUTERS) takes only 'agency' tokens (middleware/apiToken.js agencyGate).
+      if (underPrefix(p, AGENCY_PREFIXES)) {
+        if (op['x-required-scope'] !== 'agency') mismatches.push(`${m.toUpperCase()} ${p}: spec='${op['x-required-scope']}' enforcement='agency'`);
+        continue;
+      }
       // Operational/fleet-affecting routes require 'full' even though they aren't GETs:
       // the group command route, and #109 PiP (push an arbitrary web overlay to devices).
       /*
@@ -85,8 +91,22 @@ test('openapi: every operation x-required-scope matches the method-based enforce
          * ⚠️ /zapier/actions/{emergency,playlist,trigger} enforce full (routes/zapier.js) plus a
          * workspace admin: each takes over screens. The data action is ordinary content (write).
          */
-        || p === '/zapier/actions/emergency' || p === '/zapier/actions/playlist' || p === '/zapier/actions/trigger';
-      const expected = (m === 'get' || m === 'head') ? 'read' : (isFullScope ? 'full' : 'write');
+        || p === '/zapier/actions/emergency' || p === '/zapier/actions/playlist' || p === '/zapier/actions/trigger'
+        /*
+         * Added with the full API audit (discussion #321); each is requireScope('full') or
+         * requireTokenScope('full') in its handler, and openapi-scope-live.test.js proves it against
+         * the running server: pairing a screen and creating a web player (they add a screen to the
+         * estate), copying settings between screens, revoking a screen's enrol key, and the mixer's
+         * scenes and takes (they switch what is on air).
+         */
+        || p === '/provision/pair' || p === '/devices/web-player'
+        || p === '/devices/config-copy' || p === '/devices/config-copy/preview'
+        || p.endsWith('/enrol-key')
+        || p === '/mixer/scenes' || p.startsWith('/mixer/scenes/') || p === '/mixer/take';
+      // The one GET that needs full: the config-copy preview (routes/devices.js requireScope('full')),
+      // because it reads another screen's settings for a copy only a full token may make.
+      const fullGet = p === '/devices/config-copy/preview';
+      const expected = (m === 'get' || m === 'head') ? (fullGet ? 'full' : 'read') : (isFullScope ? 'full' : 'write');
       if (op['x-required-scope'] !== expected) {
         mismatches.push(`${m.toUpperCase()} ${p}: spec='${op['x-required-scope']}' enforcement='${expected}'`);
       }
@@ -100,6 +120,11 @@ test('openapi: every documented path is a token-reachable (public) router, never
   // surface (it would invite an integrator to call something their token can't reach).
   const offenders = [];
   for (const p of Object.keys(spec.paths || {})) {
+    // POST /provision/pair is the single token route under the session-only /api/provision
+    // (server.js isTokenPairRequest, #827), documented on purpose; nothing else there is.
+    if (p === '/provision/pair') continue;
+    // The agency surface is token-reachable too, by 'agency' tokens only (AGENCY_ROUTERS).
+    if (underPrefix(p, AGENCY_PREFIXES) && !underPrefix(p, JWT_ONLY_PREFIXES)) continue;
     if (underPrefix(p, JWT_ONLY_PREFIXES) || !underPrefix(p, PUBLIC_PREFIXES)) offenders.push(p);
   }
   assert.deepEqual(offenders, [], 'spec documents non-public paths:\n' + offenders.join('\n'));
@@ -150,9 +175,13 @@ test('openapi: a device documents its WAN and LAN addresses distinctly', () => {
 // location permission ScreenTinker only requests if an operator opts in. An integrator who does
 // not know that will render it as the Wi-Fi name to an end user.
 test('openapi: the wifi_ssid permission sentinel is documented', () => {
-  const ssid = spec.components.schemas.Device.properties.wifi_ssid;
-  assert.ok(ssid, 'wifi_ssid is returned by GET /devices but is not documented');
-  assert.match(ssid.description, /permission/, 'the sentinel value must be explained');
+  // wifi_ssid is a telemetry column: the device list does not select it (routes/devices.js), only
+  // the single-device read's telemetry rows carry it, so that is where the spec explains it.
+  const tel = spec.components.schemas.Device.properties.telemetry;
+  assert.ok(tel, 'the single-device telemetry rows are not documented');
+  assert.match(tel.description, /wifi_ssid/, 'wifi_ssid is returned in telemetry rows but is not documented');
+  assert.match(tel.description, /"permission"/, 'the sentinel value must be explained');
+  assert.equal(spec.components.schemas.Device.properties.wifi_ssid, undefined, 'the list does not return wifi_ssid at the top level');
 });
 
 /*

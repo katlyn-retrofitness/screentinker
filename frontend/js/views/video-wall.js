@@ -6,6 +6,8 @@ import { t, tn } from '../i18n.js';
 import * as cui from '../components/corporate-ui.js';
 import { snapMove, snapResize } from '../components/snap.js';
 import { mountWallLive } from '../components/wall-live.js';
+import { confirmDialog, promptDialog } from '../components/library/dialog.js';
+import { boundsOf, refitPlayerAfterAdd, panelsOutsidePlayer } from '../lib/wall-player-fit.js';
 
 const API = (url, opts = {}) => {
   // ⚠️ This helper bypasses api.js's routing, so it must ask the same question itself.
@@ -72,7 +74,7 @@ async function renderList(container) {
   `;
 
   document.getElementById('newWallBtn').onclick = async () => {
-    const name = prompt(t('wall.prompt_name'));
+    const name = await promptDialog({ label: t('wall.prompt_name') });
     if (!name) return;
     const wall = await API('/walls', { method: 'POST', body: JSON.stringify({ name }) });
     window.location.hash = `#/wall/${wall.id}`;
@@ -87,24 +89,27 @@ async function renderList(container) {
       return;
     }
 
+    // The mini grid below is built by Array.from(...).map(...), which the scanner cannot follow.
+    // security-ok(dom-html-sink): every interpolation is esc()'d, a Number, a fixed string or t()
     grid.innerHTML = walls.map(w => `
-      <div class="content-item" style="cursor:pointer" onclick="window.location.hash='#/wall/${w.id}'">
+      <div class="content-item" style="cursor:pointer" data-href="#/wall/${esc(w.id)}">
         <div class="content-item-preview" style="display:flex;align-items:center;justify-content:center;background:var(--bg-primary)">
-          <div style="display:grid;grid-template-columns:repeat(${w.grid_cols},1fr);gap:3px;width:60%;aspect-ratio:${w.grid_cols}/${w.grid_rows}">
+          <div style="display:grid;grid-template-columns:repeat(${Number(w.grid_cols)},1fr);gap:3px;width:60%;aspect-ratio:${Number(w.grid_cols)}/${Number(w.grid_rows)}">
             ${Array.from({ length: w.grid_cols * w.grid_rows }, (_, i) => {
               const row = Math.floor(i / w.grid_cols);
               const col = i % w.grid_cols;
               const dev = w.devices?.find(d => d.grid_col === col && d.grid_row === row);
-              return `<div style="background:${dev ? 'rgba(59,130,246,0.3)' : 'var(--bg-card)'};border:1px solid ${dev ? 'var(--accent)' : 'var(--border)'};border-radius:2px;display:flex;align-items:center;justify-content:center;font-size:8px;color:var(--text-muted);aspect-ratio:16/9">${dev?.device_name?.slice(0, 6) || ''}</div>`;
+              return `<div style="background:${dev ? 'rgba(59,130,246,0.3)' : 'var(--bg-card)'};border:1px solid ${dev ? 'var(--accent)' : 'var(--border)'};border-radius:2px;display:flex;align-items:center;justify-content:center;font-size:8px;color:var(--text-muted);aspect-ratio:16/9">${esc(dev?.device_name?.slice(0, 6) || '')}</div>`;
             }).join('')}
           </div>
         </div>
         <div class="content-item-body">
           <div class="content-item-name">${esc(w.name)}</div>
-          <div class="content-item-size">${t('wall.grid_summary', { cols: w.grid_cols, rows: w.grid_rows, n: w.devices?.length || 0 })}</div>
+          <div class="content-item-size">${tn('wall.grid_summary', w.devices?.length || 0, { cols: Number(w.grid_cols), rows: Number(w.grid_rows) })}</div>
         </div>
       </div>
     `).join('');
+    grid.querySelectorAll('[data-href]').forEach((el) => el.addEventListener('click', () => { window.location.hash = el.dataset.href; }));
   } catch (err) { showToast(err.message, 'error'); }
 }
 
@@ -240,7 +245,7 @@ async function renderWallEditor(container, wallId) {
         <span id="wallTitleText">${esc(wall.name)}</span>
         <button class="btn btn-sm" id="renameWallBtn" ${canWrite() ? '' : 'hidden'} title="${t('wall.rename')}" style="padding:2px 8px;font-size:12px">✎</button>
       </h1>
-      <div style="display:flex;gap:8px">
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
         <!-- A command to every panel, like a screen's own controls (POST /walls/:id/command). -->
         <select class="input" id="wallCommand" ${canWrite() ? '' : 'hidden'} style="width:170px;padding:4px 8px;font-size:12px;background:var(--bg-input)">
           <option value="">${t('wall.cmd_placeholder')}</option>
@@ -266,7 +271,7 @@ async function renderWallEditor(container, wallId) {
       <div id="wallLive" style="max-width:1200px"></div>
     </div>
 
-    <div style="display:flex;gap:16px;align-items:flex-start">
+    <div class="editor-split" style="display:flex;gap:16px;align-items:flex-start">
       <div style="flex:1;min-width:0">
         <div id="canvasViewport" class="wall-viewport" style="border:1px solid var(--border);border-radius:var(--radius-lg);height:75vh;min-height:560px">
           <div id="wallCanvas" class="wall-canvas"></div>
@@ -281,7 +286,7 @@ async function renderWallEditor(container, wallId) {
         </div>
         <div style="margin-top:16px">
           <h3 style="font-size:14px;margin:0 0 8px">${t('wall.playlist')}</h3>
-          <select id="wallPlaylist" class="input" style="width:300px;background:var(--bg-input)">
+          <select id="wallPlaylist" class="input" style="width:300px;max-width:100%;background:var(--bg-input)">
             <option value="">${t('wall.no_playlist')}</option>
             ${(playlists || []).map(p => `<option value="${esc(p.id)}" ${p.id === wall.playlist_id ? 'selected' : ''}>${esc(p.name)}${p.status === 'draft' ? ' (draft)' : ''}</option>`).join('')}
           </select>
@@ -320,7 +325,7 @@ async function renderWallEditor(container, wallId) {
         </div>
       </div>
 
-      <div style="width:260px;flex-shrink:0">
+      <div class="editor-side" style="width:260px;flex-shrink:0">
         <div id="selectionPanel" class="wall-selection-panel" style="margin-bottom:14px"></div>
         <h3 style="font-size:14px;margin-bottom:6px">${t('wall.available_displays')}</h3>
         <p style="color:var(--text-muted);font-size:11px;margin:0 0 8px">${t('wall.available_help')}</p>
@@ -494,9 +499,14 @@ async function renderWallEditor(container, wallId) {
   // from data coords to viewport pixels. All rect children inherit it.
   let pan = { x: 0, y: 0 };
   let zoom = 1;
+  // Zoom range. The floor is low enough that Center/fit always fits a wide wall in a laptop
+  // viewport: 6x 1080p or 3x 4K across is 11520 px, which needs about 3.5% in a 540 px canvas.
+  const MIN_ZOOM = 0.01, MAX_ZOOM = 5;
 
   function applyTransform() {
     canvas.style.transform = `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`;
+    // The resize handles are sized against this, so they stay grabbable when zoomed far out.
+    canvas.style.setProperty('--wall-inv-zoom', String(1 / zoom));
     positionZoneOverlay();   // its border and label are sized against the zoom
     const r = document.getElementById('zoomReadout');
     if (r) r.textContent = Math.round(zoom * 100) + '%';
@@ -517,7 +527,7 @@ async function renderWallEditor(container, wallId) {
     } else {
       const fitX = (vw * 0.75) / b.w;
       const fitY = (vh * 0.75) / b.h;
-      zoom = Math.max(0.1, Math.min(1, fitX, fitY));
+      zoom = Math.max(MIN_ZOOM, Math.min(1, fitX, fitY));
       pan.x = vw / 2 - (b.x + b.w / 2) * zoom;
       pan.y = vh / 2 - (b.y + b.h / 2) * zoom;
     }
@@ -720,11 +730,20 @@ async function renderWallEditor(container, wallId) {
                data-device-id="${esc(d.id)}" data-device-name="${esc(d.name)}" data-device-status="${esc(d.status)}">
             <div class="playlist-item-info">
               <div class="playlist-item-name">${esc(d.name)}</div>
-              <div class="playlist-item-meta"><span class="status-dot ${d.status}" style="display:inline-block"></span> ${d.status}</div>
+              <div class="playlist-item-meta"><span class="status-dot ${esc(d.status)}" style="display:inline-block"></span> ${esc(d.status)}</div>
             </div>
+            ${canWrite() ? `<button type="button" class="btn btn-secondary btn-sm" data-add-panel="${esc(d.id)}" title="${esc(t('wall.add_to_wall_tip'))}">${esc(t('wall.add_to_wall'))}</button>` : ''}
           </div>
         `).join('')
       : `<p style="color:var(--text-muted);font-size:12px;text-align:center;padding:12px">${t('wall.all_assigned')}</p>`;
+
+    // QA pass 3 (journey-f6): a click (or Enter) adds a panel too, not only drag and drop.
+    sidebar.querySelectorAll('[data-add-panel]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const row = btn.closest('[data-device-id]');
+        addPanelToNextCell({ device_id: row.dataset.deviceId, device_name: row.dataset.deviceName, device_status: row.dataset.deviceStatus });
+      });
+    });
 
     sidebar.querySelectorAll('[draggable]').forEach(el => {
       el.addEventListener('dragstart', (e) => {
@@ -777,6 +796,44 @@ async function renderWallEditor(container, wallId) {
   document.addEventListener('keydown', onArrowNudge);
   cleanupHooks.push(() => document.removeEventListener('keydown', onArrowNudge));
 
+  /*
+   * QA pass 3 (journey-f6): place a panel in the next free cell of the grid (Columns x Rows, the
+   * Auto-arrange pitch), then fit the view so the whole wall is on screen. The first 1080p panel
+   * dropped used to fill the view with its top-left corner off screen.
+   */
+  function addPanelToNextCell(d) {
+    if (!d || !d.device_id || screens.some((x) => x.device_id === d.device_id)) return;
+    const rotation = defaultRotationFor(d.device_id);
+    const sz = footprintOnWall(d.device_id, rotation);
+    const cols = Math.max(1, parseInt(document.getElementById('gridCols').value) || 1);
+    const bH = Math.max(0, parseInt(document.getElementById('bezelH').value) || 0);
+    const bV = Math.max(0, parseInt(document.getElementById('bezelV').value) || 0);
+    const w = Math.max(sz.w, ...screens.map((x) => x.w || 0));
+    const h = Math.max(sz.h, ...screens.map((x) => x.h || 0));
+    const origin = screens.length ? boundsOf(screens) : { x: 0, y: 0 };
+    const before = screens.length ? boundsOf(screens) : null;
+    const taken = (x, y) => screens.some((o) => x < o.x + o.w && x + sz.w > o.x && y < o.y + o.h && y + sz.h > o.y);
+    let x = origin.x, y = origin.y, c = 0, r = 0;
+    for (let i = 0; i < 1000; i++) {
+      c = i % cols; r = Math.floor(i / cols);
+      x = origin.x + c * (w + bH); y = origin.y + r * (h + bV);
+      if (!taken(x, y)) break;
+    }
+    screens.push({
+      device_id: d.device_id,
+      device_name: d.device_name || t('wall.display_fallback'),
+      device_status: d.device_status || 'offline',
+      grid_col: c, grid_row: r, rotation,
+      x, y, w: sz.w, h: sz.h,
+    });
+    // QA verify-j1: the player window follows the panels unless it was shaped by hand, so the new
+    // panel is not left outside it (black) when the layout is saved.
+    refitPlayerAfterAdd(player, before, screens);
+    markDirty();
+    renderAll();
+    centerView();
+  }
+
   // Canvas accepts sidebar drops to spawn a new screen rect
   const viewport = document.getElementById('canvasViewport');
 
@@ -822,7 +879,7 @@ async function renderWallEditor(container, wallId) {
     const worldX = (cx - pan.x) / zoom;
     const worldY = (cy - pan.y) / zoom;
     const factor = ev.deltaY < 0 ? 1.1 : 1 / 1.1;
-    const newZoom = Math.max(0.1, Math.min(5, zoom * factor));
+    const newZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom * factor));
     pan.x = cx - worldX * newZoom;
     pan.y = cy - worldY * newZoom;
     zoom = newZoom;
@@ -845,6 +902,7 @@ async function renderWallEditor(container, wallId) {
     // Drop pixel → canvas-data coord: undo viewport offset, pan, and zoom.
     const x = (e.clientX - vpRect.left - pan.x) / zoom - sz.w / 2;
     const y = (e.clientY - vpRect.top - pan.y) / zoom - sz.h / 2;
+    const before = screens.length ? boundsOf(screens) : null;
     screens.push({
       device_id: data.device_id,
       device_name: data.device_name || t('wall.display_fallback'),
@@ -852,8 +910,10 @@ async function renderWallEditor(container, wallId) {
       grid_col: 0, grid_row: 0, rotation,
       x, y, w: sz.w, h: sz.h,
     });
+    refitPlayerAfterAdd(player, before, screens);   // QA verify-j1, as Add to wall
     markDirty();
     renderAll();
+    centerView();   // QA pass 3 (journey-f6): the whole wall stays in view after a drop
   });
 
   // ---------- Toolbar ----------
@@ -1083,6 +1143,13 @@ async function renderWallEditor(container, wallId) {
   });
 
   document.getElementById('saveLayoutBtn').addEventListener('click', async () => {
+    // QA verify-j1: a panel outside the player window shows nothing there. Saying so before it is
+    // saved, rather than leaving the operator to find a black screen on the wall.
+    const outside = panelsOutsidePlayer(player, screens);
+    if (outside.length && !(await confirmDialog({
+      message: t('wall.player_uncovered_confirm', { names: outside.map((s) => s.device_name || t('wall.display_fallback')).join(', ') }),
+      confirmLabel: t('wall.save_anyway'),
+    }))) return;
     try {
       // Persist player rect + grid/bezel inputs to the wall, devices to its
       // member list. Two PUTs because the existing routes are split that way.
@@ -1130,7 +1197,7 @@ async function renderWallEditor(container, wallId) {
     e.target.value = '';
     if (!type) return;
     const label = e.target.querySelector(`option[value="${type}"]`)?.textContent || type;
-    if (WALL_DESTRUCTIVE.includes(type) && !confirm(t('wall.cmd_confirm', { cmd: label.toUpperCase(), n: screens.length, wall: wall.name }))) return;
+    if (WALL_DESTRUCTIVE.includes(type) && !(await confirmDialog({ message: t('wall.cmd_confirm', { cmd: label.toUpperCase(), n: screens.length, wall: wall.name }), danger: true }))) return;
     try {
       const r = await jsonOrThrow(`/walls/${wallId}/command`, { method: 'POST', body: JSON.stringify({ type }) });
       let msg = t('wall.toast.cmd_sent', { cmd: label, sent: r.sent, total: r.total });
@@ -1142,7 +1209,7 @@ async function renderWallEditor(container, wallId) {
   });
 
   document.getElementById('renameWallBtn').addEventListener('click', async () => {
-    const newName = prompt(t('wall.prompt_rename'), wall.name);
+    const newName = await promptDialog({ label: t('wall.prompt_rename'), value: wall.name });
     if (!newName || newName === wall.name) return;
     try {
       await API(`/walls/${wallId}`, { method: 'PUT', body: JSON.stringify({ name: newName }) });
@@ -1162,7 +1229,7 @@ async function renderWallEditor(container, wallId) {
   });
 
   document.getElementById('deleteWallBtn').addEventListener('click', async () => {
-    if (!confirm(t('wall.delete_confirm', { name: wall.name }))) return;
+    if (!(await confirmDialog({ message: t('wall.delete_confirm', { name: wall.name }), danger: true }))) return;
     try {
       await API(`/walls/${wallId}`, { method: 'DELETE' });
       showToast(t('wall.toast.deleted'), 'success');
@@ -1303,18 +1370,6 @@ function resizeHandlesHtml() {
   return ['nw','n','ne','e','se','s','sw','w']
     .map(d => `<div class="wall-handle wall-handle-${d}" data-dir="${d}"></div>`)
     .join('');
-}
-
-function boundsOf(rects) {
-  let x = Infinity, y = Infinity, x2 = -Infinity, y2 = -Infinity;
-  for (const r of rects) {
-    if (r.x < x) x = r.x;
-    if (r.y < y) y = r.y;
-    if (r.x + r.w > x2) x2 = r.x + r.w;
-    if (r.y + r.h > y2) y2 = r.y + r.h;
-  }
-  if (!isFinite(x)) return { x: 0, y: 0, w: 0, h: 0 };
-  return { x, y, w: x2 - x, h: y2 - y };
 }
 
 function intersect(a, b) {

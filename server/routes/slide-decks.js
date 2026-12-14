@@ -67,6 +67,7 @@ function present(deck) {
     playlist_id: deck.playlist_id,
     created_at: deck.created_at,
     updated_at: deck.updated_at,
+    revision: deck.revision || 0,
     doc,
     warnings: deckLib.deckWarnings(doc, voDurations(doc, deck.workspace_id)),
   };
@@ -216,6 +217,23 @@ router.put('/:id', (req, res) => {
   const deck = checkDeckAccess(req, res, true);
   if (!deck) return;
 
+  /*
+   * QA pass 5 fresh-5: the editor sends the revision it loaded (base_revision). A save over a newer
+   * version (somebody else saved, or published, since) is refused with 409 and the current revision,
+   * so the editor can offer to reload or to overwrite (by saving again with that revision). Without
+   * base_revision the save goes through as before, for API callers that never sent one.
+   */
+  const base = req.body ? req.body.base_revision : undefined;
+  if (base !== undefined && base !== null) {
+    if (!Number.isInteger(base) || base < 0) return res.status(400).json({ error: 'base_revision must be a whole number', field: 'base_revision' });
+    if (base !== (deck.revision || 0)) {
+      return res.status(409).json({
+        error: 'This deck was changed by someone else since you opened it.',
+        code: 'DECK_CHANGED', revision: deck.revision || 0, updated_at: deck.updated_at,
+      });
+    }
+  }
+
   const name = req.body && req.body.name !== undefined
     ? String(req.body.name).trim().slice(0, 120) : deck.name;
   if (!name) return res.status(400).json({ error: 'A deck needs a name.' });
@@ -224,8 +242,14 @@ router.put('/:id', (req, res) => {
     ? deckLib.normalizeDeck(req.body.doc) : deckLib.normalizeDeck(parseDoc(deck));
 
   const docJson = JSON.stringify(doc);
-  db.prepare('UPDATE slide_decks SET name = ?, doc = ?, updated_at = ? WHERE id = ?')
-    .run(name, docJson, nowSec(), deck.id);
+  // The revision check and the write are one statement: two saves that both passed the check above
+  // cannot both land (the second matches no row and is refused the same way).
+  const wrote = db.prepare('UPDATE slide_decks SET name = ?, doc = ?, updated_at = ?, revision = revision + 1 WHERE id = ? AND revision = ?')
+    .run(name, docJson, nowSec(), deck.id, deck.revision || 0);
+  if (!wrote.changes) {
+    const now = db.prepare('SELECT revision, updated_at FROM slide_decks WHERE id = ?').get(deck.id) || {};
+    return res.status(409).json({ error: 'This deck was changed by someone else since you opened it.', code: 'DECK_CHANGED', revision: now.revision || 0, updated_at: now.updated_at });
+  }
   // #940: a photo bound to a data source field is downloaded now, in the background, so the editor
   // preview and the published slide have it before the source's next sync.
   if (docJson.includes('_ds":"{{ds:')) require('../lib/data-sources/images').requestFor(deck.workspace_id);
@@ -238,7 +262,8 @@ router.put('/:id', (req, res) => {
    */
   if (name !== deck.name && deck.playlist_id) {
     const pl = db.prepare('SELECT id, name, workspace_id FROM playlists WHERE id = ?').get(deck.playlist_id);
-    if (pl && pl.workspace_id === deck.workspace_id && pl.name === deck.name) {
+    // #714: an admin-locked playlist keeps its name unless an admin renames the deck.
+    if (pl && pl.workspace_id === deck.workspace_id && pl.name === deck.name && !require('./playlists').adminLockedFor(req, pl.id)) {
       db.prepare("UPDATE playlists SET name = ?, updated_at = strftime('%s','now') WHERE id = ?").run(name, pl.id);
       require('../lib/revisions').recordCurrent(db, 'playlist', pl.id, { actor: require('../lib/releases').actorOf(req), summary: 'Renamed' });
     }
@@ -274,9 +299,11 @@ function publishDeckNow(deck, req) {
   const out = deckLib.publishDeck(db, {
     deck, doc: parseDoc(deck), userId: req.user.id, playlistId: deck.playlist_id,
     publishedWidgetIds: priorIds,
+    publishedVariants: deck.published_variants,
   });
-  db.prepare('UPDATE slide_decks SET doc = ?, playlist_id = ?, published_widget_ids = ?, updated_at = ? WHERE id = ?')
-    .run(JSON.stringify(out.doc), out.playlistId, JSON.stringify(out.publishedWidgetIds), nowSec(), deck.id);
+  // Publish writes the document too (each slide's widget id), so it moves the revision on.
+  db.prepare('UPDATE slide_decks SET doc = ?, playlist_id = ?, published_widget_ids = ?, published_variants = ?, published_aspect = ?, updated_at = ?, revision = revision + 1 WHERE id = ?')
+    .run(JSON.stringify(out.doc), out.playlistId, JSON.stringify(out.publishedWidgetIds), JSON.stringify(out.publishedVariants || {}), out.publishedAspect || '16:9', nowSec(), deck.id);
   // `release`: reached only through releaseSlideDeck, past the gate.
   require('./playlists').publishPlaylist(out.playlistId, req, undefined, { release: true });
   /*
@@ -352,13 +379,17 @@ router.delete('/:id', (req, res) => {
 
   const alsoPublished = req.query.with_published === '1' || req.query.with_published === 'true';
   let removedWidgets = 0;
+  let ownIds = [];
+  try { ownIds = JSON.parse(deck.published_widget_ids || '[]'); } catch (e) { ownIds = []; }
+  if (!Array.isArray(ownIds)) ownIds = [];
+  ownIds = [...new Set(ownIds.filter((v) => typeof v === 'string' && v))];
+  const variantIds = deckLib.variantIds(deck.published_variants);
+  // #714: removing the published slides (or the shape variants screens are swapped to) changes what
+  // an admin-locked playlist plays, so only an admin of its workspace may do it.
+  if ((alsoPublished || variantIds.length) && require('./playlists').adminLockRefused(req, res, deck.playlist_id)) return;
 
-  if (alsoPublished && deck.playlist_id) {
-    let ownIds = [];
-    try { ownIds = JSON.parse(deck.published_widget_ids || '[]'); } catch (e) { ownIds = []; }
-    if (!Array.isArray(ownIds)) ownIds = [];
-    ownIds = [...new Set(ownIds.filter((v) => typeof v === 'string' && v))];
-    const tx = db.transaction(() => {
+  const tx = db.transaction(() => {
+    if (alsoPublished && deck.playlist_id) {
       for (const widgetId of ownIds) {
         // Only this deck's own playlist, and only while it is in the deck's workspace.
         db.prepare(`DELETE FROM playlist_items WHERE playlist_id = ? AND widget_id = ?
@@ -372,11 +403,38 @@ router.delete('/:id', (req, res) => {
           removedWidgets += r.changes;
         }
       }
-    });
-    tx();
+    }
+    /*
+     * #1093: the deck's shape variants go on EVERY delete, with or without with_published. The
+     * record of them (published_variants) goes with the deck row, so a variant left behind here
+     * would be orphaned for good. dropVariantWidget keeps one that something plays by hand.
+     */
+    for (const vId of variantIds) {
+      removedWidgets += deckLib.dropVariantWidget(db, vId, deck.workspace_id);
+    }
+    db.prepare('DELETE FROM slide_decks WHERE id = ?').run(deck.id);
+  });
+  tx();
+
+  /*
+   * #1093: screens that played an extra shape were swapped to a variant at payload time. With the
+   * deck gone they play the main layout; push them now (same best-effort push as publishDeckNow)
+   * rather than leave them on a removed widget until their next refresh.
+   */
+  if (variantIds.length) {
+    try {
+      const io = req && req.app && req.app.get('io');
+      if (io) {
+        const { buildPlaylistPayload } = require('../ws/deviceSocket');
+        const commandQueue = require('../lib/command-queue');
+        const { devicesPlayingWidget } = require('../lib/devices-playing');
+        const ids = new Set();
+        for (const w of ownIds) for (const d of devicesPlayingWidget(w)) ids.add(d);
+        for (const d of ids) commandQueue.queueOrEmitPlaylistUpdate(io.of('/device'), d, buildPlaylistPayload);
+      }
+    } catch (_) { /* best effort; the heartbeat refresh picks it up */ }
   }
 
-  db.prepare('DELETE FROM slide_decks WHERE id = ?').run(deck.id);
   require('../lib/library-folders').forget(db, 'slide_deck', deck.id);   // where it was filed
   res.json({
     success: true,

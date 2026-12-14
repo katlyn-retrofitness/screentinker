@@ -9,6 +9,7 @@ import { mountZoneOverrides } from '../components/zone-overrides.js';
 import { openContentPicker } from '../components/content-picker.js';
 import { esc, livenessBadge, hydrateAuthImages, screenshotUrl, compareVersions, canWrite } from '../utils.js';
 import { t, tn } from '../i18n.js';
+import { confirmDialog, promptDialog } from '../components/library/dialog.js';
 import { showDeviceOwnerQRModal } from '../components/device-owner-qr-modal.js';
 import { frameDeviceOutput, displayAspectRatio } from '../lib/device-frame.js';
 import * as gettingStarted from '../components/getting-started.js';
@@ -23,6 +24,7 @@ import { setupViewAccess } from '../components/view-access-card.js';
 import { mountDeviceSection as mountScreenVerify } from '../components/screen-verify.js';
 import { mountPreviewAtTime, renderGroupAt } from '../components/preview-at-time.js';
 import { HEALTH_COLOR, healthWarningText, healthIcon, worstLevel } from '../components/device-health.js';
+import { openSnoozeModal, riskTag } from '../components/os-risk-modals.js';
 
 // The player distinguishes three cases for the Wi-Fi name, because "--" was hiding a real
 // answer: Android 8.1+ refuses to reveal the SSID to an app without location permission, and a
@@ -231,6 +233,7 @@ function applyPreviewPolling(device) {
 let currentDevice = null;
 let statusHandler = null;
 let healthHandler = null;
+let otaHandler = null;
 let screenshotHandler = null;
 let playbackHandler = null;
 let logHandler = null;
@@ -700,6 +703,30 @@ function isRokuDevice(device) {
  * OS report and telemetry, and, for a player that manages its OS, the OS line, the last upgrade
  * and the Check / Install buttons. Every value from the report goes through esc() or a number.
  */
+/*
+ * #1165 / #1167: on an Android screen, whether its app is behind the APK this server serves (the
+ * same rule as the Screens page, views/dashboard.js isBehindServedApk), and whether the last APK
+ * update could not install because the APK is signed by another key (server lib/apk-ota-failure.js).
+ */
+function apkFailureLine(device) {
+  const f = device.ota_failure_current;
+  if (!f || f.code !== 'signature_mismatch') return '';
+  return `<div class="apk-failure" style="font-size:11px;color:var(--danger);margin-top:4px">${esc(t('device.apk.signature_mismatch', { version: f.version || '?' }))}</div>`;
+}
+async function fillApkBehind(device) {
+  if (device.platform_family !== 'android' || !device.app_version) return;
+  let served = null;
+  try { served = (await (await fetch('/api/version')).json()).apk_version || null; } catch (_) { served = null; }
+  const c = served ? compareVersions(device.app_version, served) : null;
+  const host = document.getElementById('apkStatusLine');
+  if (!host || c === null || c >= 0 || (currentDevice && currentDevice.id !== device.id)) return;
+  const line = document.createElement('div');
+  line.className = 'apk-behind';
+  line.style.cssText = 'font-size:11px;color:var(--warning);margin-top:4px';
+  line.textContent = t('device.apk.behind', { version: served });
+  host.prepend(line);
+}
+
 function osUpdateEffectiveText(device) {
   const e = device.os_update_effective;
   if (!e) return '';
@@ -707,6 +734,18 @@ function osUpdateEffectiveText(device) {
     policy: t('device.os_update.' + (['notify', 'security', 'all'].includes(e.policy) ? e.policy : 'notify')),
     time: e.time,
   }));
+}
+/* Snooze or end the snooze of one security finding (lib/os-risk.js), for a workspace admin. */
+function riskAction(device, w) {
+  const r = w.risk;
+  if (!r || !device.os_risk || !device.os_risk.can_snooze) return '';
+  if (r.state === 'pending' || r.state === 'overdue') {
+    return `<button type="button" class="btn btn-secondary btn-sm" style="margin-left:auto;padding:1px 8px" data-dev-risk-snooze="${esc(w.code)}">${esc(t('os_risk.snooze.button'))}</button>`;
+  }
+  if (r.state === 'snoozed' && r.snooze_id) {
+    return `<button type="button" class="btn btn-secondary btn-sm" style="margin-left:auto;padding:1px 8px" data-dev-risk-end="${esc(r.snooze_id)}">${esc(t('os_risk.snooze.end'))}</button>`;
+  }
+  return '';
 }
 function renderHealthCard(device, can) {
   const warnings = Array.isArray(device.health_warnings) ? device.health_warnings : [];
@@ -718,7 +757,8 @@ function renderHealthCard(device, can) {
   const rows = warnings.map((w) => `
       <div style="display:flex;gap:8px;align-items:flex-start;font-size:13px;margin:4px 0">
         ${healthIcon(w.level, 14) || `<span style="color:var(--${HEALTH_COLOR[w.level] || 'text-muted'})">●</span>`}
-        <span>${esc(healthWarningText(w))}</span>
+        <span>${esc(healthWarningText(w))}${w.risk ? ` ${riskTag(w.risk)}` : ''}</span>
+        ${riskAction(device, w)}
       </div>`).join('');
   let osLine = '';
   if (h) {
@@ -771,14 +811,31 @@ function renderHealthCard(device, can) {
 }
 
 function wireHealthCard(device) {
+  document.querySelectorAll('#deviceHealthCard [data-dev-risk-snooze]').forEach((b) => b.addEventListener('click', () => {
+    openSnoozeModal({
+      scope: 'device', deviceId: device.id, deviceName: device.name || device.id, code: b.getAttribute('data-dev-risk-snooze'),
+      days: device.os_risk && device.os_risk.snooze_days, onDone: () => refreshHealthCard(device.id),
+    });
+  }));
+  document.querySelectorAll('#deviceHealthCard [data-dev-risk-end]').forEach((b) => b.addEventListener('click', async () => {
+    b.disabled = true;
+    try {
+      await api.endOsSnooze(b.getAttribute('data-dev-risk-end'));
+      showToast(t('os_risk.toast.ended'), 'success');
+      refreshHealthCard(device.id);
+    } catch (err) {
+      showToast((err && err.message) || t('os_updates.toast.save_failed'), 'error');
+      b.disabled = false;
+    }
+  }));
   document.getElementById('osHealthCheckBtn')?.addEventListener('click', () => {
     sendCommand(device.id, 'os_health_check', {}, (ack) => {
       if (!reportCommandRefusal('os_health_check', ack)) showToast(t('device.health.toast.checking'), 'success');
     });
   });
   for (const [id, mode] of [['osUpdateSecurityBtn', 'security'], ['osUpdateAllBtn', 'all']]) {
-    document.getElementById(id)?.addEventListener('click', () => {
-      if (!confirm(t('device.health.confirm_install.' + mode, { name: device.name || '' }))) return;
+    document.getElementById(id)?.addEventListener('click', async () => {
+      if (!(await confirmDialog({ message: t('device.health.confirm_install.' + mode, { name: device.name || '' }) }))) return;
       sendCommand(device.id, 'os_update', { mode, reboot: true }, (ack) => {
         if (!reportCommandRefusal('os_update', ack)) showToast(t('device.health.toast.installing'), 'success');
       });
@@ -853,6 +910,18 @@ const PRELOAD_STAGES = ['off', 'images', 'all'];
 function runsWebPlayer(device) {
   if (!device) return false;
   return isWebDevice(device) || isBrightSignDevice(device) || String(device.platform || '').toLowerCase().includes('vega');
+}
+/*
+ * #1174: the video codecs this screen's player reported it cannot decode (devices.missing_video_codecs,
+ * a JSON list from av1/vp9/hevc), shown under the H.264 copies switch. Only the fixed names, in
+ * capitals, so nothing the player sent is ever drawn as it came.
+ */
+function reportedMissingCodecs(device) {
+  let list = [];
+  try { list = JSON.parse(device && device.missing_video_codecs || '[]'); } catch (_) { list = []; }
+  if (!Array.isArray(list)) return [];
+  const names = { av1: 'AV1', vp9: 'VP9', hevc: 'HEVC' };
+  return Object.keys(names).filter((k) => list.includes(k)).map((k) => names[k]);
 }
 function preloadSupported(device) {
   return isAndroidDevice(device) || runsWebPlayer(device) || isNativeDevice(device);
@@ -1030,6 +1099,22 @@ export function render(container, deviceId) {
   on('device-status', statusHandler);
   healthHandler = (data) => { if (data && data.device_id === deviceId) refreshHealthCard(deviceId); };
   on('device-health', healthHandler);
+  // #1167: the player could not install an APK update (or a later one cleared that).
+  otaHandler = async (data) => {
+    if (!data || data.device_id !== deviceId) return;
+    if (data.ota_failure === 'signature_mismatch') {
+      showToast(t('device.apk.signature_mismatch_toast', { version: data.ota_failure_version || '?' }), 'error');
+    }
+    try {
+      const fresh = await api.getDevice(deviceId);
+      const host = document.getElementById('apkStatusLine');
+      if (!fresh || !host) return;
+      host.querySelectorAll('.apk-failure').forEach((n) => n.remove());
+      // security-ok(dom-html-sink): apkFailureLine esc()s the only server value (the version)
+      host.insertAdjacentHTML('beforeend', apkFailureLine(fresh));
+    } catch (_) { /* the next load shows it */ }
+  };
+  on('device-ota', otaHandler);
   on('screenshot-ready', screenshotHandler);
   on('playback-state', playbackHandler);
   on('device-log', logHandler);
@@ -1164,7 +1249,8 @@ async function loadDevice(deviceId, activeTab = null) {
         </div>
         <div class="device-header-actions">
           <button class="btn btn-secondary btn-sm" id="devicePreviewBtn">${t('device.preview_btn')}</button>
-          <button class="btn btn-secondary btn-sm" id="renameBtn">${t('device.rename')}</button>
+          ${/* A view-only member sees none of the header's write actions (the server refuses each). */ ''}
+          ${canEditWorkspace() ? `<button class="btn btn-secondary btn-sm" id="renameBtn">${t('device.rename')}</button>` : ''}
           ${can('remote.screenshot') && previewMode !== 'off' ? `
           <button class="btn btn-secondary btn-sm" id="screenshotBtn">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -1173,7 +1259,7 @@ async function loadDevice(deviceId, activeTab = null) {
             </svg>
             ${t('device.screenshot_btn')}
           </button>` : ''}
-          ${talkAvailable && can('remote.talk') ? `
+          ${talkAvailable && can('remote.talk') && canEditWorkspace() ? `
           <button data-advanced-ui class="btn btn-secondary btn-sm" id="startTalkBtn">🎙️ ${t('device.talk.start')}</button>
           ${can('remote.talk') ? `<button data-advanced-ui class="btn btn-secondary btn-sm" id="start2wayBtn">🎙️ ${t('device.talk.two_way')}</button>` : ''}
           <button class="btn btn-danger btn-sm" id="stopTalkBtn" style="display:none">${t('device.talk.stop')}</button>
@@ -1186,9 +1272,10 @@ async function loadDevice(deviceId, activeTab = null) {
           ${/* #980: not data-advanced-ui, because the Manager app (Simple view) opens this page from an
                 Identify QR to fix remounted panels. Editors only; the server checks again. */ ''}
           ${canEditWorkspace() && !device.mirror_of ? `<button class="btn btn-secondary btn-sm" id="configCopyBtn">${t('config_copy.button')}</button>` : ''}
+          ${canEditWorkspace() ? `
           <button data-advanced-ui class="btn btn-secondary btn-sm" id="moveDeviceBtn">${t('move.button')}</button>
           <button data-advanced-ui class="btn btn-secondary btn-sm" id="blockDeviceBtn">${esc(device.blocked ? t('device.block.unblock') : t('device.block.block'))}</button>
-          <button class="btn btn-danger btn-sm" id="deleteDeviceBtn">${t('device.remove')}</button>
+          <button class="btn btn-danger btn-sm" id="deleteDeviceBtn">${t('device.remove')}</button>` : ''}
         </div>
       </div>
 
@@ -1198,7 +1285,7 @@ async function loadDevice(deviceId, activeTab = null) {
         /* system.kiosk opens the row too: COMMAND_CAPABILITY accepts it for lock_now / power_menu,
            and it is how a Linux player that runs its own kiosk session gets these controls without
            claiming to be an Android device owner. Each button is gated on what it sends. */
-        (device.tier === 2 || can('system.device_owner') || can('system.kiosk')) ? `
+        (device.tier === 2 || can('system.device_owner') || can('system.kiosk')) && canEditWorkspace() ? `
       <div data-advanced-ui style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:8px 0 4px" title="${isNativeDevice(device) ? t('device.tier2.tip_linux') : t('device.tier2.tip')}">
         <span style="font-size:12px;color:var(--text-muted)">${isNativeDevice(device) ? t('device.tier2.label_linux') : t('device.tier2.label')}</span>
         ${(device.tier === 2 || can('system.reboot')) ? `
@@ -1258,6 +1345,7 @@ async function loadDevice(deviceId, activeTab = null) {
 
       <!-- Now Playing Tab -->
       <div class="tab-content active" id="tab-nowplaying">
+        ${wallPanelNotice(device)}
         ${/* #632: the page opens on THIS tab, and the only sign of an unpublished edit was the banner
               on the Playlist tab — so "I added a picture and the screen never changed" looked like a
               player fault. Say it where the operator is looking; the Publish button stays where it was. */ ''}
@@ -1298,6 +1386,7 @@ async function loadDevice(deviceId, activeTab = null) {
         ${/* Head office decides what plays here: its own section replaces the picker, the layout
               selector, the draft banner (head office's draft, not the store's) and the item list. */ ''}
         ${device.playlist_source === 'corporate' ? corporatePlaylistTab(device) : `
+        ${wallPanelNotice(device)}
         ${device.playlist_status === 'draft' ? `
         <div id="deviceDraftBanner" style="background:#78350f;border:1px solid #92400e;border-radius:var(--radius);padding:14px 20px;margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;gap:16px">
           <div style="display:flex;align-items:center;gap:10px;color:#fbbf24">
@@ -1456,7 +1545,7 @@ async function loadDevice(deviceId, activeTab = null) {
           </div>
           <div class="info-card">
             <div class="info-card-label">${t('device.info.ip_address')}</div>
-            <div class="info-card-value small">${device.ip_address || '--'}</div>
+            <div class="info-card-value small">${esc(device.ip_address || '--')}</div>
           </div>
           <div class="info-card">
             <!-- Two different addresses, and conflating them confused a customer into reading their
@@ -1486,12 +1575,12 @@ async function loadDevice(deviceId, activeTab = null) {
                   ? (latestTelemetry.battery_level != null ? t('device.info.battery_charging_pct', { level: latestTelemetry.battery_level }) : t('device.info.battery_charging'))
                   : (device.power_source === 'usb' || latestTelemetry.power_source === 'usb')
                     ? (latestTelemetry.battery_level != null ? t('device.info.battery_mains_pct', { level: latestTelemetry.battery_level }) : t('device.info.battery_mains'))
-                    : (latestTelemetry.battery_level != null ? `${latestTelemetry.battery_level}%` : '--')
+                    : (latestTelemetry.battery_level != null ? `${esc(latestTelemetry.battery_level)}%` : '--')
             }</div>
             ${latestTelemetry.battery_level != null ? `
             <div class="progress-bar">
               <div class="progress-bar-fill ${latestTelemetry.battery_level > 50 ? 'success' : latestTelemetry.battery_level > 20 ? 'warning' : 'danger'}"
-                   style="width:${latestTelemetry.battery_level}%"></div>
+                   style="width:${esc(latestTelemetry.battery_level)}%"></div>
             </div>` : ''}
           </div>` : ''}
           ${device.android_version && !device.android_version.startsWith('Web/') ? `
@@ -1552,7 +1641,7 @@ async function loadDevice(deviceId, activeTab = null) {
           ${latestTelemetry.temperature_c != null ? `
           <div class="info-card">
             <div class="info-card-label">${t('device.info.temperature')}</div>
-            <div class="info-card-value small" id="telTemp">${latestTelemetry.temperature_c}&deg;C</div>
+            <div class="info-card-value small" id="telTemp">${esc(latestTelemetry.temperature_c)}&deg;C</div>
           </div>` : ''}
           ${latestTelemetry.humidity != null ? `
           <div class="info-card">
@@ -1612,6 +1701,7 @@ async function loadDevice(deviceId, activeTab = null) {
             <div class="info-card-value small">${esc(device.app_version || '--')}</div>
             ${device.client_version && device.client_version !== device.app_version ? `
             <div style="font-size:11px;color:var(--text-muted);margin-top:2px">${esc(device.client_version)}</div>` : ''}
+            <div id="apkStatusLine">${apkFailureLine(device)}</div>
           </div>
           <!-- The Linux player sends android_version '' (it is not Android), so it never reaches the
                Android arm; its OS and model are on the hardware_os_version / hardware_model cards
@@ -1872,6 +1962,14 @@ async function loadDevice(deviceId, activeTab = null) {
             </label>
             <div style="font-size:11px;color:var(--text-muted);margin:4px 0 0 24px">${t('device.native_video.hint')}</div>
           </div>` : ''}
+          ${!isEmbeddedDevice(device) ? `
+          <div style="margin:12px 0">
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
+              <input type="checkbox" id="h264CopiesToggle" ${Number(device.h264_copies) === 1 ? 'checked' : ''}> ${esc(t('device.h264_copies.toggle'))}
+            </label>
+            <div style="font-size:11px;color:var(--text-muted);margin:4px 0 0 24px">${esc(t('device.h264_copies.hint'))}</div>
+            ${reportedMissingCodecs(device).length ? `<div style="font-size:11px;color:var(--text-muted);margin:4px 0 0 24px">${esc(t('device.h264_copies.reported', { codecs: reportedMissingCodecs(device).join(', ') }))}</div>` : ''}
+          </div>` : ''}
           ${preloadSupported(device) ? `
           <div class="form-group" style="max-width:360px">
             <label for="preloadModeSelect">${esc(t('device.preload.label'))}</label>
@@ -2041,8 +2139,8 @@ async function loadDevice(deviceId, activeTab = null) {
             <hr style="border-color:var(--border);margin:8px 0">` : ''}
             ${can('remote.input') ? `
             <!-- Key pad -->
-            <button class="btn btn-secondary btn-sm" onclick="window._sendKey('KEYCODE_VOLUME_UP')">${t('device.remote.vol_up')}</button>
-            <button class="btn btn-secondary btn-sm" onclick="window._sendKey('KEYCODE_VOLUME_DOWN')">${t('device.remote.vol_down')}</button>
+            <button class="btn btn-secondary btn-sm" data-remote-key="KEYCODE_VOLUME_UP">${t('device.remote.vol_up')}</button>
+            <button class="btn btn-secondary btn-sm" data-remote-key="KEYCODE_VOLUME_DOWN">${t('device.remote.vol_down')}</button>
             <hr style="border-color:var(--border);margin:8px 0">
             <!-- System View controls — auto-unlocked on a device owner (#161: full-screen via the
                  accessibility path, no MediaProjection consent); locked until enabled otherwise.
@@ -2063,39 +2161,39 @@ async function loadDevice(deviceId, activeTab = null) {
                  NOTE: no backticks anywhere in this comment - it lives inside a template literal
                  and one would terminate the string. -->
             <div id="systemViewControls" style="opacity:${isAndroidDevice(device) && device.tier !== 2 ? '0.4' : '1'};pointer-events:${isAndroidDevice(device) && device.tier !== 2 ? 'none' : 'auto'}">
-              <button class="btn btn-secondary btn-sm" onclick="window._sendKey('KEYCODE_HOME')">${t('device.remote.home')}</button>
-              <button class="btn btn-secondary btn-sm" onclick="window._sendKey('KEYCODE_BACK')">${t('device.remote.back')}</button>
+              <button class="btn btn-secondary btn-sm" data-remote-key="KEYCODE_HOME">${t('device.remote.home')}</button>
+              <button class="btn btn-secondary btn-sm" data-remote-key="KEYCODE_BACK">${t('device.remote.back')}</button>
               ${isAndroidDevice(device) ? `
               <!-- KEYCODE_APP_SWITCH is handled only by the APK (WebSocketService.kt). The web
                    player and Tizen have no case for it, so off Android it is a dead button. -->
-              <button class="btn btn-secondary btn-sm" onclick="window._sendKey('KEYCODE_APP_SWITCH')">${t('device.remote.recents')}</button>` : ''}
-              <button class="btn btn-danger btn-sm" onclick="window._sendKey('KEYCODE_POWER')">${t('device.remote.power')}</button>
+              <button class="btn btn-secondary btn-sm" data-remote-key="KEYCODE_APP_SWITCH">${t('device.remote.recents')}</button>` : ''}
+              <button class="btn btn-danger btn-sm" data-remote-key="KEYCODE_POWER">${t('device.remote.power')}</button>
               <hr style="border-color:var(--border);margin:8px 0">
-              <button class="btn btn-secondary btn-sm" onclick="window._sendKey('KEYCODE_DPAD_UP')">&#9650;</button>
+              <button class="btn btn-secondary btn-sm" data-remote-key="KEYCODE_DPAD_UP">&#9650;</button>
               <div style="display:flex;gap:4px">
-                <button class="btn btn-secondary btn-sm" style="flex:1" onclick="window._sendKey('KEYCODE_DPAD_LEFT')">&#9664;</button>
-                <button class="btn btn-secondary btn-sm" style="flex:1" onclick="window._sendKey('KEYCODE_DPAD_RIGHT')">&#9654;</button>
+                <button class="btn btn-secondary btn-sm" style="flex:1" data-remote-key="KEYCODE_DPAD_LEFT">&#9664;</button>
+                <button class="btn btn-secondary btn-sm" style="flex:1" data-remote-key="KEYCODE_DPAD_RIGHT">&#9654;</button>
               </div>
-              <button class="btn btn-secondary btn-sm" onclick="window._sendKey('KEYCODE_DPAD_DOWN')">&#9660;</button>
-              <button class="btn btn-primary btn-sm" onclick="window._sendKey('KEYCODE_DPAD_CENTER')">${t('device.remote.ok')}</button>
+              <button class="btn btn-secondary btn-sm" data-remote-key="KEYCODE_DPAD_DOWN">&#9660;</button>
+              <button class="btn btn-primary btn-sm" data-remote-key="KEYCODE_DPAD_CENTER">${t('device.remote.ok')}</button>
               ${isAndroidDevice(device) ? `
               <hr style="border-color:var(--border);margin:8px 0">
               <!-- 'settings' opens the Android settings activity. It is not in COMMAND_CAPABILITY,
                    so the server forwards it to any player and a non-Android one silently drops it
                    (tizen/js/app.js falls through to "unknown command"). -->
-              <button class="btn btn-secondary btn-sm" onclick="window._sendCmd('settings')">${t('device.remote.settings')}</button>` : ''}
+              <button class="btn btn-secondary btn-sm" data-remote-cmd="settings">${t('device.remote.settings')}</button>` : ''}
               ${can('display.power') ? `
               <hr style="border-color:var(--border);margin:8px 0">
               <div style="display:flex;gap:4px">
-                <button class="btn btn-secondary btn-sm" id="remoteScreenOffBtn" style="flex:1" onclick="window._sendCmd('screen_off')">${t('device.remote.scrn_off')}</button>
-                <button class="btn btn-secondary btn-sm" style="flex:1" onclick="window._sendCmd('screen_on')">${t('device.remote.scrn_on')}</button>
+                <button class="btn btn-secondary btn-sm" id="remoteScreenOffBtn" style="flex:1" data-remote-cmd="screen_off">${t('device.remote.scrn_off')}</button>
+                <button class="btn btn-secondary btn-sm" style="flex:1" data-remote-cmd="screen_on">${t('device.remote.scrn_on')}</button>
               </div>` : ''}
             </div>` : ''}
             ${device.tier === 2 ? `
             <span style="font-size:10px;color:var(--success);line-height:1.2;display:block;margin-top:8px">${t('device.remote.system_view_owner')}</span>
             ` : `
             ${isAndroidDevice(device) ? `
-            <button class="btn btn-primary btn-sm" id="enableSystemCaptureBtn" onclick="window._enableSystemView()" title="${t('device.remote.system_view_tooltip')}" style="margin-top:8px">
+            <button class="btn btn-primary btn-sm" id="enableSystemCaptureBtn" title="${t('device.remote.system_view_tooltip')}" style="margin-top:8px">
               ${t('device.remote.enable_system_view')}
             </button>
             <span id="systemViewHint" style="font-size:10px;color:var(--text-muted);line-height:1.2;display:block;margin-top:4px">${t('device.remote.system_view_hint')}</span>` : ''}
@@ -2242,6 +2340,17 @@ async function loadDevice(deviceId, activeTab = null) {
         if (hint) hint.textContent = t('device.remote.unlocked_hint');
       }, 5000);
     };
+    // The remote pad's buttons (data-remote-key / data-remote-cmd), bound here rather than inline
+    // onclick: the dashboard's CSP has script-src-attr 'none'. They call the window._ helpers above.
+    contentEl.querySelectorAll('[data-remote-key]').forEach((b) => b.addEventListener('click', () => {
+      if (window._sendKey) window._sendKey(b.dataset.remoteKey);
+    }));
+    contentEl.querySelectorAll('[data-remote-cmd]').forEach((b) => b.addEventListener('click', () => {
+      if (window._sendCmd) window._sendCmd(b.dataset.remoteCmd);
+    }));
+    contentEl.querySelector('#enableSystemCaptureBtn')?.addEventListener('click', () => {
+      if (window._enableSystemView) window._enableSystemView();
+    });
 
     // Terminal tab: #161 device-owner shell on Android (tier 2), or the Linux player's one-shot shell
     // (system.shell), plus push-a-package; and the Interactive PTY where system.pty is declared.
@@ -2509,6 +2618,40 @@ function playlistSourceBadge(device) {
     );
   }
   return '';
+}
+
+/*
+ * A video wall panel plays the wall's content: the server refuses a playlist or added content on the
+ * panel itself (409 WALL_PANEL), and the wall's layout replaces the panel's own. So the page says
+ * which wall, links to it, and turns off the controls that would only bounce. Head office outranks
+ * a wall, and its own section already covers that case.
+ */
+function isWallPanel(device) {
+  return !!device.wall_id && device.playlist_source !== 'corporate';
+}
+
+function wallPanelNotice(device) {
+  if (!isWallPanel(device)) return '';
+  const name = device.wall_name || device.wall_id;
+  const link = `<a href="#/wall/${encodeURIComponent(device.wall_id)}">${esc(name)}</a>`;
+  // The sentence is translated with the name in it; split on the placeholder so the translation
+  // is escaped as text and only the link is markup.
+  const [before, after = ''] = t('device.wall_panel.notice', { name: '\u0000' }).split('\u0000');
+  return `<div class="wall-panel-notice" role="note" style="background:var(--bg-secondary);border:1px solid var(--border);border-radius:var(--radius);padding:10px 16px;margin-bottom:12px;font-size:13px">
+    ${esc(before)}${link}${esc(after)}
+    <a class="btn btn-secondary btn-sm" style="margin-left:8px" href="#/wall/${encodeURIComponent(device.wall_id)}">${esc(t('device.wall_panel.open'))}</a>
+  </div>`;
+}
+
+function lockWallPanelControls(device) {
+  if (!isWallPanel(device)) return;
+  const why = t('device.wall_panel.locked');
+  for (const id of ['playlistPicker', 'addContentBtn', 'deviceLayoutSelect', 'applyLayoutBtn']) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    el.disabled = true;
+    el.title = why;
+  }
 }
 
 /* ── Head office (corporate) on the device page (spec §7.9) ───────────────────────────────────
@@ -2851,7 +2994,7 @@ function renderMirrors(device) {
   el.querySelectorAll('[data-remove-mirror]').forEach((btn) => btn.addEventListener('click', async () => {
     const id = btn.getAttribute('data-remove-mirror');
     const m = list.find((x) => x.id === id);
-    if (!confirm(t('device.mirrors.confirm_remove', { name: m ? m.name : '' }))) return;
+    if (!(await confirmDialog({ message: t('device.mirrors.confirm_remove', { name: m ? m.name : '' }), danger: true }))) return;
     try {
       await api.deleteDevice(id);
       device.mirrors = list.filter((x) => x.id !== id);
@@ -2901,8 +3044,8 @@ function setupEnrolKey(device) {
       try { document.execCommand('copy'); showToast(t('device.enrol.copied')); }
       catch { showToast(t('device.enrol.copy_failed'), 'error'); }
     });
-    host.querySelector('#enrolRollBtn')?.addEventListener('click', () => {
-      if (!confirm(t('device.enrol.confirm_roll'))) return;
+    host.querySelector('#enrolRollBtn')?.addEventListener('click', async () => {
+      if (!(await confirmDialog({ message: t('device.enrol.confirm_roll'), danger: true }))) return;
       mint(true);
     });
     /*
@@ -3241,7 +3384,7 @@ async function showReAdoptModal(device) {
       const s = snapshots[parseInt(btn.dataset.i, 10)];
       let msg = t('device.readopt.confirm', { source: s.device_name || t('device.readopt.unnamed'), target: device.name || '' });
       if (s.blocked) msg += '\n\n⚠ ' + t('device.readopt.confirm_blocked');   // explicit: target will go dark
-      if (!confirm(msg)) return;
+      if (!(await confirmDialog({ message: msg, danger: !!s.blocked }))) return;
       btn.disabled = true;
       try {
         await api.reAdoptDevice(device.id, s.ref);
@@ -3263,7 +3406,7 @@ function setupActions(device) {
   // applies it on its next reconnect, and an operator rotating a leaked PIN needs to know
   // which of those happened rather than assuming access is already revoked.
   async function applyPin(body, confirmMsg) {
-    if (confirmMsg && !confirm(confirmMsg)) return;
+    if (confirmMsg && !(await confirmDialog({ message: confirmMsg, danger: true }))) return;
     try {
       const r = await api.setDevicePin(device.id, body);
       device.settings_pin = r.settings_pin;
@@ -3278,8 +3421,8 @@ function setupActions(device) {
   document.getElementById('rotatePinBtn')?.addEventListener('click', () =>
     applyPin({ rotate: true }, t('device.pin.rotate_confirm')));
 
-  document.getElementById('setPinBtn')?.addEventListener('click', () => {
-    const pin = prompt(t('device.pin.set_prompt'));
+  document.getElementById('setPinBtn')?.addEventListener('click', async () => {
+    const pin = await promptDialog({ label: t('device.pin.set_prompt') });
     if (pin === null) return;
     applyPin({ pin });
   });
@@ -3302,7 +3445,7 @@ function setupActions(device) {
 
   // Rename
   document.getElementById('renameBtn')?.addEventListener('click', async () => {
-    const name = prompt(t('device.prompt_new_name'), device.name);
+    const name = await promptDialog({ label: t('device.prompt_new_name'), value: device.name });
     if (name && name !== device.name) {
       try {
         await api.updateDevice(device.id, { name });
@@ -3522,6 +3665,9 @@ function setupActions(device) {
         // Android native video plane. Only sent when its control rendered (Android players).
         ...(document.getElementById('nativeVideoToggle')
           ? { native_video: document.getElementById('nativeVideoToggle').checked ? 1 : 0 } : {}),
+        // #1174: H.264 copies of AV1/VP9/HEVC videos. Only sent when its control rendered.
+        ...(document.getElementById('h264CopiesToggle')
+          ? { h264_copies: document.getElementById('h264CopiesToggle').checked ? 1 : 0 } : {}),
         // Preview mode. Only sent when its control rendered (a player that can take screenshots).
         ...(document.getElementById('previewModeSelect')
           ? { preview_mode: document.getElementById('previewModeSelect').value } : {}),
@@ -3595,12 +3741,16 @@ function setupActions(device) {
       try {
         devicePublishBtn.disabled = true;
         devicePublishBtn.textContent = t('device.draft.publishing');
-        await api.publishPlaylist(device.playlist_id);
-        showToast(t('device.toast.published'));
+        // QA pass 3 (journey-6): the same path as Publish on the playlist page: the accessibility
+        // check first, and a workspace that requires review gets a submission, not a 403.
+        const outcome = await publishOrSubmit(device.playlist_id);
+        showToast(outcome === 'review' ? t('device.simple.needs_review') : t('device.toast.published'), outcome === 'review' ? 'info' : 'success');
         loadDevice(device.id, 'playlist');
       } catch (err) {
         devicePublishBtn.disabled = false;
         devicePublishBtn.textContent = t('device.draft.publish');
+        // "Go back and fix" in the accessibility check: nothing went out, and the dialog said so.
+        if (err && err.code === 'a11y_cancelled') return;
         showToast(err.message, 'error');
       }
     });
@@ -3608,7 +3758,7 @@ function setupActions(device) {
   const deviceDiscardBtn = document.getElementById('deviceDiscardDraftBtn');
   if (deviceDiscardBtn && device.playlist_id) {
     deviceDiscardBtn.addEventListener('click', async () => {
-      if (!confirm(t('device.confirm_discard_draft'))) return;
+      if (!(await confirmDialog({ message: t('device.confirm_discard_draft'), danger: true }))) return;
       try {
         await api.discardPlaylistDraft(device.playlist_id);
         showToast(t('device.toast.draft_discarded'));
@@ -3627,8 +3777,8 @@ function setupActions(device) {
         const opt = document.createElement('option');
         opt.value = p.id;
         opt.textContent = p.is_auto_generated
-          ? t('device.playlist_picker.with_auto', { name: p.name, n: p.item_count })
-          : t('device.playlist_picker.with_count', { name: p.name, n: p.item_count });
+          ? tn('device.playlist_picker.with_auto', p.item_count || 0, { name: p.name })
+          : tn('device.playlist_picker.with_count', p.item_count || 0, { name: p.name });
         if (p.id === device.playlist_id) opt.selected = true;
         playlistPicker.appendChild(opt);
       });
@@ -3688,7 +3838,7 @@ function setupActions(device) {
       const others = devices.filter(d => d.id !== device.id);
       if (!others.length) { showToast(t('device.copy.no_other_devices'), 'info'); return; }
 
-      const targetId = prompt(t('device.copy.prompt', { list: others.map((d, i) => `${i + 1}. ${d.name}`).join('\n') }));
+      const targetId = await promptDialog({ label: t('device.copy.prompt', { list: others.map((d, i) => `${i + 1}. ${d.name}`).join('\n') }) });
       if (!targetId) return;
       const target = others[parseInt(targetId) - 1];
       if (!target) { showToast(t('device.copy.invalid_selection'), 'error'); return; }
@@ -3700,7 +3850,7 @@ function setupActions(device) {
         body: JSON.stringify({ replace: false })
       });
       const data = await res.json();
-      if (res.ok) showToast(t('device.copy.toast', { n: data.copied, device: target.name }), 'success');
+      if (res.ok) showToast(tn('device.copy.toast', data.copied || 0, { device: target.name }), 'success');
       else showToast(data.error, 'error');
     } catch (err) { showToast(err.message, 'error'); }
   });
@@ -3710,8 +3860,8 @@ function setupActions(device) {
   document.getElementById('deviceOwnerBtn')?.addEventListener('click', () => showDeviceOwnerQRModal());
 
   // #161 Tier-2 controls (rendered only for device-owner panels).
-  const t2 = (type, confirm) => {
-    if (confirm && !window.confirm(confirm)) return;
+  const t2 = async (type, confirmMsg) => {
+    if (confirmMsg && !(await confirmDialog({ message: confirmMsg, danger: true }))) return;
     sendCommand(device.id, type, {});
     showToast(t('device.tier2.sent'), 'success');
   };
@@ -3864,12 +4014,12 @@ function setupActions(device) {
   // #312 follow-up: point this device at a new server URL. The panel VERIFIES the address before
   // committing and rolls back if unreachable, but a typo still costs a round-trip and (on a healthy
   // switch) a reconnect, so confirm the exact old -> new here first.
-  document.getElementById('setServerUrlBtn')?.addEventListener('click', () => {
+  document.getElementById('setServerUrlBtn')?.addEventListener('click', async () => {
     const suggested = window.location.origin;
-    const url = (prompt(t('device.ctl.set_server_url_prompt'), suggested) || '').trim().replace(/\/+$/, '');
+    const url = ((await promptDialog({ label: t('device.ctl.set_server_url_prompt'), value: suggested })) || '').trim().replace(/\/+$/, '');
     if (!url) return;
     if (!/^https?:\/\//i.test(url)) { showToast(t('device.ctl.set_server_url_bad'), 'error'); return; }
-    if (!confirm(t('device.ctl.set_server_url_confirm', { url }))) return;
+    if (!(await confirmDialog({ message: t('device.ctl.set_server_url_confirm', { url }) }))) return;
     sendCommand(device.id, 'set_server_url', { url }, (ack) => {
       if (ack?.delivered) showToast(t('device.ctl.set_server_url_dispatched', { url }), 'success');
       else if (ack?.reason === 'unsupported') showToast(t('device.toast.command_unsupported', { cmd: t('device.ctl.set_server_url'), cap: ack.capability || '' }), 'error');
@@ -3940,6 +4090,7 @@ function setupActions(device) {
   // Drops every staged APK on the panel so the next check downloads afresh. The escape hatch for a
   // player holding a bad download — a cached file that cannot install but is reused every attempt.
   wireHealthCard(device);
+  fillApkBehind(device);   // #1165
 
   document.getElementById('clearUpdateCacheBtn')?.addEventListener('click', () => {
     sendWithFeedback('clear_update_cache', t('device.ctl.clear_update_cache'), 'device.toast.update_cache_cleared');
@@ -3995,7 +4146,7 @@ function setupActions(device) {
   trigSecretBtn?.addEventListener('click', async () => {
     // ⚠️ Rotating invalidates whatever the integrator already typed into their control system, and
     // there is no way to un-rotate. Confirm rather than treating it as an ordinary button.
-    if (trigSecretSet && !confirm(t('device.trigcfg.rotate_confirm'))) return;
+    if (trigSecretSet && !(await confirmDialog({ message: t('device.trigcfg.rotate_confirm'), danger: true }))) return;
     try {
       const res = await api.setTriggerSecret(device.id, { rotate: true });
       if (res.secret) {
@@ -4176,7 +4327,7 @@ async function setupPlaylistActions(device) {
       layouts.filter(l => !l.is_template).forEach(l => {
         const opt = document.createElement('option');
         opt.value = l.id;
-        opt.textContent = t('device.layout.zones_count', { name: l.name, n: l.zones?.length || 0 });
+        opt.textContent = tn('device.layout.zones_count', l.zones?.length || 0, { name: l.name });
         if (device.layout_id === l.id) opt.selected = true;
         select.appendChild(opt);
       });
@@ -4184,7 +4335,7 @@ async function setupPlaylistActions(device) {
       layouts.filter(l => l.is_template).forEach(l => {
         const opt = document.createElement('option');
         opt.value = l.id;
-        opt.textContent = t('device.layout.template_zones_count', { name: l.name, n: l.zones?.length || 0 });
+        opt.textContent = tn('device.layout.template_zones_count', l.zones?.length || 0, { name: l.name });
         if (device.layout_id === l.id) opt.selected = true;
         select.appendChild(opt);
       });
@@ -4192,6 +4343,8 @@ async function setupPlaylistActions(device) {
   } catch (err) {
     console.warn('Failed to load layouts:', err);
   }
+
+  lockWallPanelControls(device);
 
   // Apply layout button
   document.getElementById('applyLayoutBtn')?.addEventListener('click', async () => {
@@ -4863,6 +5016,7 @@ export function cleanup() {
   if (diagPollTimer) { clearInterval(diagPollTimer); diagPollTimer = null; }
   if (statusHandler) off('device-status', statusHandler);
   if (healthHandler) { off('device-health', healthHandler); healthHandler = null; }
+  if (otaHandler) { off('device-ota', otaHandler); otaHandler = null; }
   if (screenshotHandler) off('screenshot-ready', screenshotHandler);
   if (playbackHandler) off('playback-state', playbackHandler);
   if (logHandler) off('device-log', logHandler);

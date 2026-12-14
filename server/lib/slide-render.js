@@ -92,7 +92,9 @@ const EASINGS = Object.freeze({
  */
 const slideFonts = require('./slide-fonts');
 const { FIX_HOUR_CYCLE_JS } = require('./hour-cycle');
+const { SCREEN_LOCALE_JS } = require('./screen-locale');
 const slideVis = require('./slide-visibility');
+const slideTap = require('./slide-tap');
 
 /*
  * ⚠️ FOUR FLAGS, AND `text` AND `glyphs` ARE NOT THE SAME QUESTION.
@@ -494,6 +496,11 @@ function normalizeSlide(raw) {
        * without groups normalizes to exactly the object it always did.
        */
       ...(typeof src.group === 'string' && GROUP_RE.test(src.group) ? { group: src.group } : {}),
+      /*
+       * Interactive slides (lib/slide-tap.js): what a tap on this element does. Present only when
+       * set, so a slide without one normalizes to exactly the object it always did.
+       */
+      ...(slideTap.normalizeTap(src.tap) ? { tap: slideTap.normalizeTap(src.tap) } : {}),
       style: {
         color: color(style.color, '#FFFFFF'),
         /*
@@ -580,6 +587,12 @@ function normalizeSlide(raw) {
      * stored key to tell players the item is see-through.
      */
     ...(tplIn.transparent_bg === true ? { transparent: true } : {}),
+    /*
+     * Interactive slides (lib/slide-tap.js): the slide waits while someone uses it, and the slide ids
+     * its taps go to, mapped to their widgets by publish. Present only when set.
+     */
+    ...(slideTap.normalizeInteractive(tplIn.interactive) ? { interactive: slideTap.normalizeInteractive(tplIn.interactive) } : {}),
+    ...(slideTap.normalizeLinks(tplIn.links) ? { links: slideTap.normalizeLinks(tplIn.links) } : {}),
     /*
      * ⚠️ A PHOTO BEHIND THE WORDS, AND A SCRIM IN FRONT OF IT.
      *
@@ -1212,8 +1225,10 @@ const FIT_SCRIPT = `<script>
 })();
 </script>`;
 
+// security-ok(server-html-interp): FIX_HOUR_CYCLE_JS and SCREEN_LOCALE_JS are this repository's own functions' source (lib/hour-cycle.js, lib/screen-locale.js), fixed at load, no request data
 const LIVE_SCRIPT = `<script>
 ${FIX_HOUR_CYCLE_JS}
+${SCREEN_LOCALE_JS}
 (function () {
   var els = document.querySelectorAll('.live');
   if (!els.length) return;
@@ -1271,18 +1286,30 @@ ${FIX_HOUR_CYCLE_JS}
       : h > 0 ? h + u[1] + ' ' + m + u[2] + ' ' + ss + u[3]
       : m + u[2] + ' ' + ss + u[3];
   }
+  var screenLocCache = null;
+  function screenLoc() { return screenLocCache || (screenLocCache = screenLocale()); }
   function text(el, kind, now) {
     if (kind === 'countdown') return span(el, now);
-    var loc = at(el, 'data-loc', '') || undefined;
+    // No locale: the screen's language, not the engine default (lib/screen-locale.js, qa-tv-2).
+    var loc = at(el, 'data-loc', '') || screenLoc();
     var tz = at(el, 'data-tz', '') || stageTz;
     var o = opts(el, kind);
     if (kind === 'clock') o = fixHourCycle(loc, o);   // lib/hour-cycle.js: 12-hour never shows 00:38
     var when = new Date(now);
+    // A 24-hour clock is zero-padded ('05:04'). Chrome 53 (Android 7 WebView) ignores hour:'2-digit'
+    // when hour12 is false and shows '5:04', so the hour is padded here rather than trusted to Intl.
+    // Only a leading single ASCII digit followed by a separator is touched (QA pass 3, players-6).
+    var pad = kind === 'clock' && at(el, 'data-fmt', '24').charAt(0) !== '1';
+    function fmt(x) {
+      var s = new Intl.DateTimeFormat(loc, x).format(when);
+      return pad ? s.replace(/^([^0-9]*)([0-9])(?=[^0-9])/, function (m, lead, h) { return lead + '0' + h; }) : s;
+    }
     if (tz) {
       o.timeZone = tz;
-      try { return new Intl.DateTimeFormat(loc, o).format(when); } catch (e) { delete o.timeZone; }
+      try { return fmt(o); } catch (e) { delete o.timeZone; }
     }
-    try { return new Intl.DateTimeFormat(loc, o).format(when); } catch (e) {}
+    try { return fmt(o); } catch (e) {}
+    try { return kind === 'clock' ? when.toLocaleTimeString(loc) : when.toLocaleDateString(loc); } catch (e) {}
     try { return kind === 'clock' ? when.toLocaleTimeString() : when.toLocaleDateString(); } catch (e) {}
     return '';
   }
@@ -1312,7 +1339,7 @@ const PATCH_SCRIPT = `<script>
     for (var k in f){ if(!Object.prototype.hasOwnProperty.call(f,k)) continue;
       var n=document.querySelectorAll('[data-ds="'+sel(k)+'"]');
       if(!n.length) continue;
-      for(var i=0;i<n.length;i++){ n[i].textContent=String(f[k]); }
+      for(var i=0;i<n.length;i++){ var v=f[k]==null?'':String(f[k]); var fb=n[i].getAttribute('data-ds-fallback'); n[i].textContent=String(v===''&&fb?fb:v); }
       out.push(k);
     }
     return out;
@@ -1392,9 +1419,17 @@ ${VIS_SOURCE}
  * escaped on its own at the call site, so the output is identical in text to the plain path, just
  * segmented. Returns null when the text has no ds tag (the caller keeps the plain-string path).
  */
+/*
+ * QA pass 9: `{{ds:slug.key|text}}` shows `text` while the field is empty (a timetable feed that
+ * returned an empty list showed "B12:  at  B14: "). Up to 100 characters, no braces or line breaks.
+ * The plain `{{ds:slug.key}}` form is unchanged.
+ */
+// A fresh global regex each call (a shared /g one carries lastIndex between callers).
+const dsFallbackTag = () => /\{\{ds:([a-zA-Z0-9_-]+)\.([a-zA-Z0-9_]+)(?:\|([^{}\r\n]{0,100}))?\}\}/g;
+
 function interpolateSegments(text, resolveData) {
   if (typeof text !== 'string' || !text.includes('{{ds:')) return null;
-  const re = /\{\{ds:([a-zA-Z0-9_-]+)\.([a-zA-Z0-9_]+)\}\}/g;
+  const re = dsFallbackTag();
   const segs = [];
   let last = 0; let m; let any = false;
   while ((m = re.exec(text)) !== null) {
@@ -1407,7 +1442,9 @@ function interpolateSegments(text, resolveData) {
         else val = String(v);
       }
     }
-    segs.push({ slug: m[1], key: m[2], value: val.slice(0, MAX_FIELD_CHARS) });
+    const fallback = m[3] !== undefined ? m[3].trim() : null;
+    if (val === '' && fallback) val = fallback;
+    segs.push({ slug: m[1], key: m[2], value: val.slice(0, MAX_FIELD_CHARS), ...(fallback ? { fallback } : {}) });
     any = true;
     last = m.index + m[0].length;
   }
@@ -1423,19 +1460,52 @@ function interpolateDataSources(text, resolveData) {
   // If you need to bring a value into markup in a new place, keep escaping it on the way out —
   // do not use this function to build HTML.
   if (typeof text !== 'string' || !text.includes('{{ds:')) return text;
-  return text.replace(/\{\{ds:([a-zA-Z0-9_-]+)\.([a-zA-Z0-9_]+)\}\}/g, (match, slug, key) => {
+  return text.replace(dsFallbackTag(), (match, slug, key, fb) => {
+    const fallback = fb !== undefined ? fb.trim().slice(0, MAX_FIELD_CHARS) : '';
     if (typeof resolveData === 'function') {
       const val = resolveData(slug, key);
       if (val !== undefined && val !== null) {
+        let out;
         if (typeof val === 'object') {
-          try { return JSON.stringify(val).slice(0, MAX_FIELD_CHARS); }
-          catch (_) { return ''; }
-        }
-        return String(val).slice(0, MAX_FIELD_CHARS);
+          try { out = JSON.stringify(val).slice(0, MAX_FIELD_CHARS); }
+          catch (_) { out = ''; }
+        } else out = String(val).slice(0, MAX_FIELD_CHARS);
+        return out === '' ? fallback : out;
       }
     }
-    return '';
+    return fallback;
   });
+}
+
+/*
+ * #1093: one deck, a layout per screen shape. A shape is { aspect, elements: { <slot>: { x, y, w,
+ * h, hidden } } }, the box overrides lib/slide-deck.js keeps per extra shape. This applies them to a
+ * STORED slide config (template.elements[].box) and stamps the shape's aspect, so normalizeSlide
+ * then clamps the numbers like any other box. Content, style, motion and taps are untouched: only
+ * the boxes move, and a `hidden` element is left out of this shape. An element with no override
+ * keeps its main layout box. Elements are matched by slot, the identifier the stored document
+ * already has (the editor keeps slots unique within a slide).
+ *
+ * Pure and total: anything unusable returns the config as given.
+ */
+function applyShapeLayout(rawConfig, shape) {
+  const cfg = (rawConfig && typeof rawConfig === 'object') ? rawConfig : {};
+  if (!shape || typeof shape !== 'object' || !ASPECT_RE.test(String(shape.aspect || ''))) return cfg;
+  const tpl = (cfg.template && typeof cfg.template === 'object') ? cfg.template : {};
+  const over = (shape.elements && typeof shape.elements === 'object' && !Array.isArray(shape.elements)) ? shape.elements : {};
+  const has = (k) => Object.prototype.hasOwnProperty.call(over, k);
+  const els = Array.isArray(tpl.elements) ? tpl.elements : [];
+  const out = [];
+  for (const e of els) {
+    const slot = e && typeof e === 'object' && typeof e.slot === 'string' ? e.slot : null;
+    const o = slot && has(slot) && over[slot] && typeof over[slot] === 'object' ? over[slot] : null;
+    if (!o) { out.push(e); continue; }
+    if (o.hidden === true) continue;
+    const box = { ...((e.box && typeof e.box === 'object') ? e.box : {}) };
+    for (const k of ['x', 'y', 'w', 'h']) if (typeof o[k] === 'number' && Number.isFinite(o[k])) box[k] = o[k];
+    out.push({ ...e, box });
+  }
+  return { ...cfg, template: { ...tpl, aspect: String(shape.aspect), elements: out } };
 }
 
 /**
@@ -1445,7 +1515,8 @@ function interpolateDataSources(text, resolveData) {
  * stays a pure function of its inputs and can be tested without a database.
  */
 function renderSlideHtml(rawConfig, opts = {}) {
-  const slide = normalizeSlide(rawConfig);
+  // #1093: `opts.shape` renders one of the deck's extra layouts. Absent, the config is untouched.
+  const slide = normalizeSlide(opts.shape ? applyShapeLayout(rawConfig, opts.shape) : rawConfig);
   const resolveImage = typeof opts.resolveImage === 'function' ? opts.resolveImage : () => null;
   /*
    * `resolvePoster(contentId)`: the URL of a video's first-frame still (lib/video-poster.js), or null.
@@ -1524,6 +1595,13 @@ function renderSlideHtml(rawConfig, opts = {}) {
    */
   const visConds = slide.elements.map((e) => e.visibleWhen || null);
   const hasVis = visConds.some(Boolean);
+  // Interactive slides: the tap script only on a slide with a tap action or that waits for people.
+  // QA devices-2: a page opened from an interactive slide (the /render route's st_home + st_idle,
+  // slideTap.homeIdle) keeps the home slide's idle time when it has none of its own, so it still
+  // goes home, and gets the tap script for that even with no taps of its own.
+  const carriedIdle = Number.isInteger(opts.homeIdle) && opts.homeIdle > 0 ? opts.homeIdle : 0;
+  const interactive = slide.interactive || (carriedIdle ? { idle_sec: carriedIdle } : null);
+  const hasTap = !!interactive || slide.elements.some((e) => e.tap);
   const screenTz = typeof opts.timezone === 'string' && opts.timezone.length <= 64 && TZ_RE.test(opts.timezone)
     ? opts.timezone : '';
   const visTz = hasVis ? screenTz : '';
@@ -1716,7 +1794,7 @@ function renderSlideHtml(rawConfig, opts = {}) {
         // Slug lowercased so the marker matches the field-patch push, which only knows the source's
         // canonical slug (slugs are matched case-insensitively, as showsChange in data-sources does).
         // The key stays exact: Temp and temp are different fields.
-        ? `<span data-ds="${escapeHtml(seg.slug.toLowerCase())}.${escapeHtml(seg.key)}">${escapeHtml(seg.value)}</span>`
+        ? `<span data-ds="${escapeHtml(seg.slug.toLowerCase())}.${escapeHtml(seg.key)}"${seg.fallback ? ` data-ds-fallback="${escapeHtml(seg.fallback)}"` : ''}>${escapeHtml(seg.value)}</span>`
         : escapeHtml(seg.text))).join('');
       return `<div class="e t" style="${css.filter(Boolean).join(';')}">${marked}</div>`;
     }
@@ -1735,6 +1813,19 @@ function renderSlideHtml(rawConfig, opts = {}) {
      * (see EXIT_SCRIPT). Every element's markup starts with `<div class="e`, so the attribute goes
      * in front of the class without touching what each kind built.
      */
+    /*
+     * A tap action rides as data, like a condition: TAP_SCRIPT acts on it. A 'slide' tap names the
+     * other slide's WIDGET (publish's links); one whose slide is gone or never published does nothing.
+     */
+    const tap = slide.elements[i].tap;
+    if (tap) {
+      const to = tap.action === 'url' ? tap.url : tap.action === 'slide' ? ((slide.links || {})[tap.slide] || '') : '';
+      if (tap.action !== 'slide' || to) {
+        // security-ok(server-html-interp): the action is one of three words and the target an http(s) URL checked by slide-tap.webUrl or a widget id matched by a strict regex, both escapeHtml'd
+        // tabindex + role (QA tv2-6): a TV remote reaches it too; TAP_SCRIPT moves focus with the arrows.
+        html = html.replace(/^<div /, `<div data-st-tap="${escapeHtml(tap.action)}"${to ? ` data-st-to="${escapeHtml(to)}"` : ''} tabindex="0" role="button" `);
+      }
+    }
     const x = slide.elements[i].exit;
     if (!x) return html;
     const m = slide.elements[i].motion;
@@ -1861,7 +1952,10 @@ function renderSlideHtml(rawConfig, opts = {}) {
      overflow:hidden clips to the stage rather than to the page, so nothing spills into the bars. */
   .stage { position:relative; width:100%; height:100%; overflow:hidden;
            background:${slide.transparent ? 'transparent' : slide.background}; container-type:size; }
-  .e { position:absolute; }${hasVis ? `
+  .e { position:absolute; }${hasTap ? `
+  [data-st-tap] { cursor:pointer; -webkit-tap-highlight-color:transparent; user-select:none; -webkit-user-select:none; outline:none; }
+  /* Remote control (QA tv2-6): a ring on the focused element, only once the arrows are in use. */
+  body.st-keys [data-st-tap]:focus, body.st-keys [data-st-tap].st-kf { outline:0.6vmin solid #3b82f6; outline-offset:0.4vmin; }` : ''}${hasVis ? `
   /* An element whose "show when" does not hold right now (lib/slide-visibility.js). Each one
      with a condition sits on its own layer: Android 7's WebView (Chrome 53) left a black band
      where an element on the stage's layer was taken away, because it did not repaint what was
@@ -1914,7 +2008,14 @@ function renderSlideHtml(rawConfig, opts = {}) {
   // Only a slide with something to hold: an entrance, an exit or a clip, and still in the head, so
   // it sees every clip the parser adds. Every other slide renders byte for byte as before.
   bgVideoUrl || slide.elements.some((e) => e.motion || e.exit || e.kind === 'video') ? HOLD_SCRIPT : ''}</head>
-<body><div class="stage"${hasVis
+<body${hasTap && interactive
+    // security-ok(server-html-interp): a whole number of seconds from slide-tap.normalizeInteractive
+    ? ` data-st-idle="${Number(interactive.idle_sec) || 0}"` : ''}${hasTap && opts.language
+    // security-ok(server-html-interp): one of slide-tap.BACK_LABELS' fixed words, escapeHtml'd
+    ? ` data-st-back="${escapeHtml(slideTap.backLabel(opts.language))}"` : ''}${hasTap && opts.keysOpened === true
+    ? ' data-st-keys="1"' : ''}${hasTap && typeof opts.pageAddr === 'string' && opts.pageAddr
+    // security-ok(server-html-interp): slide-tap.pageAddr, a fixed path plus encodeURIComponent'd query, escapeHtml'd
+    ? ` data-st-addr="${escapeHtml(opts.pageAddr)}"` : ''}><div class="stage"${hasVis
     // security-ok(server-html-interp): a zone matched by TZ_RE and a JSON object of data values, both escapeHtml'd into attributes; the page only compares them
     ? ` data-st-tz="${escapeHtml(visTz)}" data-st-vv="${escapeHtml(JSON.stringify(visValues))}"` : ''}${liveTz
     // security-ok(server-html-interp): a zone matched by TZ_RE, escapeHtml'd into an attribute; the live script only formats with it
@@ -1926,14 +2027,14 @@ function renderSlideHtml(rawConfig, opts = {}) {
   slide.elements.some((e) => e.exit) ? EXIT_SCRIPT : ''}${
   faces || customFaces ? FONT_SCRIPT : ''}${
   fieldMarkers && Object.keys(fieldSegments).length ? PATCH_SCRIPT : ''}${
-  hasVis ? VIS_SCRIPT : ''}</body></html>`;
+  hasVis ? VIS_SCRIPT : ''}${hasTap ? slideTap.TAP_SCRIPT : ''}</body></html>`;
 }
 
 module.exports = {
   ANIMATIONS, EASINGS, KINDS, TZ_RE,
   CLOCK_FORMATS, DATE_FORMATS, QR_EC, IMAGE_FITS,
   MAX_ELEMENTS, MAX_FIELD_CHARS, MAX_FIELDS, MAX_SLIDE_VIDEOS,
-  normalizeSlide, settleTime, exitFitTime, renderSlideHtml, interpolateDataSources,
+  normalizeSlide, settleTime, exitFitTime, renderSlideHtml, interpolateDataSources, applyShapeLayout, ASPECT_RE,
   EXIT_ANIMATIONS, EXIT_SCRIPT, HOLD_SCRIPT,
   GRADIENT_TYPES, fillCss, gradientPaint,
   // Exported for tests: the QR matrix and the constant script are the two pieces whose properties

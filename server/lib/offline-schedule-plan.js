@@ -38,7 +38,11 @@ function utcCandidatesForLocal(clock, y, mo, day, min) {
   if (!clock || typeof clock.offsetAt !== 'function') return [];
   const naive = Date.UTC(y, mo - 1, day, Math.floor(min / 60), min % 60);
   const candidates = new Set();
-  for (const delta of [-12, -3, 0, 3, 12]) {
+  // The probes must reach both sides of any transition near the real instant, which is naive minus
+  // an offset anywhere from -12 h to +14 h (+13:45 Chatham). At [-12..12] a zone east of UTC+12
+  // had every probe after its fall-back, so the occurrence before it had no edge (QA time-5).
+  // Only one probe on each side is needed: no zone has two transitions within 30 hours.
+  for (const delta of [-15, -12, -3, 0, 3, 12, 15]) {
     const probe = naive + delta * 60 * MINUTE_MS;
     const candidate = naive - clock.offsetAt(probe);
     if (sameLocal(clock(candidate), y, mo, day, min)) candidates.add(candidate);
@@ -46,7 +50,21 @@ function utcCandidatesForLocal(clock, y, mo, day, min) {
   return [...candidates];
 }
 
+/*
+ * A schedule pinned to its own zone (lib/device-timezone pinnedScheduleTz) changes state on that
+ * zone's wall clock, not the screen's: its edges are found on its own clock as well. Every edge
+ * minute is tried on every clock; an extra candidate only costs one evaluation.
+ */
 function transitionCandidates(schedules, clock, start, end) {
+  const { pinnedScheduleTz } = require('./device-timezone');
+  const { makeClock } = require('./local-clock');
+  const zones = new Set((schedules || []).map(pinnedScheduleTz).filter(Boolean));
+  const out = new Set(clockCandidates(schedules, clock, start, end));
+  for (const z of zones) for (const c of clockCandidates(schedules, makeClock(z), start, end)) out.add(c);
+  return [...out].sort((a, b) => a - b);
+}
+
+function clockCandidates(schedules, clock, start, end) {
   const first = clock(start);
   if (!first) return [];
   const edges = new Set([0]);
@@ -96,7 +114,7 @@ function build({ schedules, timezone, now = Date.now(), horizonMs = DEFAULT_HORI
   }
   const candidates = schedules || [];
   const select = useLocalParts
-    ? (ms) => pickAt(candidates, clock(ms), timezone)
+    ? (ms) => pickAt(candidates, clock(ms), timezone, ms)
     : (ms) => pick(candidates, new Date(ms), timezone);
   const start = Number(now);
   const end = start + Math.max(MINUTE_MS, Math.min(Number(horizonMs) || DEFAULT_HORIZON_MS, DEFAULT_HORIZON_MS));

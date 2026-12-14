@@ -70,6 +70,13 @@ const RESTORED = {
   kiosk_sessions: { optional: 'proof_of_play' },
   qr_links: {},
   qr_scans: { optional: 'proof_of_play' },
+  // QA pass 9 (verify9-3): "Now serving" queues and curbside locations are CREATED AGAIN from their
+  // settings, never copied (import-restore.js RECREATED, lib/queue-curbside-carry.js, the same code
+  // as the workspace import): new customer and staff links, today's numbers start at 1, no tickets
+  // or check-ins (the export never carries them). Their widgets are pointed at the new ones, and the
+  // reconnect checklist names each one whose QR code must be printed again.
+  queues: { recreated: true },
+  curbside_locations: { recreated: true },
   sign_translations: {},
   widgets: {},
   // data sources and feeds
@@ -152,6 +159,8 @@ const RESTORED = {
  */
 const ORG_IMPORT_SKIPS = {
   workspace_reviewers: 'Reviewers are people: once your members accept their invites, choose the reviewers again (Settings → Approvals).',
+  member_groups: 'Member groups are about people: once your members accept their invites, set the groups up again (Members, Member groups).',
+  member_group_members: 'Follows the member groups above.',
   scim_users: 'People provisioned by SCIM are provisioned again by your identity provider once you give it this server\'s SCIM address and a new token.',
   scim_group_members: 'Follows the SCIM people above: your identity provider sends the group members again.',
   scim_workspace_grants: 'Follows the SCIM people above.',
@@ -160,9 +169,7 @@ const ORG_IMPORT_SKIPS = {
 
 /* Never restored, in either mode — each with the reason. */
 const NOT_RESTORED = {
-  queues: 'A queue\'s customer and staff links are credentials that do not leave a server. Create the queue again on the new server, print its new QR code and hand staff the new link.',
-  queue_events: 'The old server\'s queue log (the last 20 calls) follows the queue, which is created again.',
-  curbside_locations: 'A curbside location\'s customer and staff links are credentials that do not leave a server. Create the location again on the new server, print its new QR codes and hand staff the new link.',
+  queue_events: 'The old server\'s queue log (the last 20 calls) belongs to the old queue. The queue is created again with new links, and its log starts again.',
   mixer_scenes: 'Mixer scenes name their source and cameras by ids that change in a move. Save them again on the new server (Mixer → Save as a scene).',
   org_deletion_requests: 'A scheduled deletion of the old organization does not follow it to the new server.',
   storage_profiles: 'Storage bucket credentials never leave a server, so the media is restored into this server\'s storage. Set a bucket up again if you used one.',
@@ -192,6 +199,8 @@ const NOT_RESTORED = {
   conversion_events: 'The hosting service\'s own product analytics, not your organization\'s data.',
   feedback: 'Feedback sent to the hosting service about its product, not your organization\'s data.',
   outbound_ledger: 'The old server\'s record of the hosts it contacted; this server keeps its own.',
+  os_risk_snoozes: 'Snoozes name screens by ids that change in a move; snooze again on the new server. The archive keeps the old ones as a record.',
+  os_risk_acceptances: 'A risk acceptance covers the screens and findings that existed on the old server. Accept again on the new server (OS updates, Risk acceptance); the archive keeps the old records.',
 };
 
 /*
@@ -277,7 +286,7 @@ const REFS = {
   revisions: { resource_id: '*', parent_id: 'revisions', submission_id: 'submissions', file_ref: null, thumb_ref: null },
   submissions: { resource_id: '*', request_id: 'content_requests' },
   play_logs: { client_event_id: 'external', zone_id: 'layout_zones', layout_id: 'layouts' },
-  play_log_hourly: { device_id: 'devices', content_id: '*' },
+  play_log_hourly: { device_id: 'devices', content_id: '*', widget_id: 'widgets' },
   audience_buckets: { device_id: 'devices', item_id: '*', playlist_id: 'playlists' },
   device_usage_daily: { device_id: 'devices' },
   device_status_log: { device_id: 'devices' },

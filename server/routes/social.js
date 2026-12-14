@@ -22,8 +22,13 @@ function ctx(req, res) {
   if (!req.workspaceId || !req.organizationId) { res.status(403).json({ error: 'No workspace context' }); return false; }
   return true;
 }
-const isOrgAdmin = (req) => !!(req.isPlatformAdmin || req.actingAs || req.orgRole === 'org_owner' || req.orgRole === 'org_admin');
-const isEditor = (req) => isOrgAdmin(req) || (req.workspaceRole && req.workspaceRole !== 'workspace_viewer');
+// lib/permissions: a platform admin, or the org's owner/admin. NOT req.actingAs: that is also true
+// for a platform_operator (and a support session), who may look at any org but holds no owner power
+// (lib/tenancy #13), and a connection is credentials into the customer's social accounts. Same rule
+// as routes/bi-connections.js.
+const { isOrgAdmin } = require('../lib/permissions');
+// Feeds are workspace content: platform staff acting-as keep the write access they have everywhere.
+const isEditor = (req) => !!(isOrgAdmin(req) || req.actingAs || (req.workspaceRole && req.workspaceRole !== 'workspace_viewer'));
 function requireOrgAdmin(req, res) {
   if (!ctx(req, res)) return false;
   if (!isOrgAdmin(req)) { res.status(403).json({ error: 'Only an organization admin can manage social connections.', code: 'SOCIAL_ADMIN_REQUIRED' }); return false; }
@@ -49,7 +54,7 @@ router.get('/connections', (req, res) => {
 router.post('/connections', (req, res) => {
   if (!requireOrgAdmin(req, res)) return;
   let input;
-  try { input = conns.normaliseInput(req.body); } catch (e) { return res.status(e.status || 400).json({ error: e.message }); }
+  try { input = conns.normaliseInput(req.body); } catch (e) { return res.status(e.status || 400).json(require('../lib/api-errors').errorBody(e.message, e.field)); }
   const row = conns.create(db, req.organizationId, req.user.id, input);
   audit(req, 'social_connection.create', { connection_id: row.id, kind: row.kind, name: row.name });
   res.status(201).json(conns.present(row));
@@ -65,7 +70,7 @@ router.put('/connections/:id', (req, res) => {
   if (!requireOrgAdmin(req, res)) return;
   const row = loadConn(req, res); if (!row) return;
   let input;
-  try { input = conns.normaliseInput(req.body, row); } catch (e) { return res.status(e.status || 400).json({ error: e.message }); }
+  try { input = conns.normaliseInput(req.body, row); } catch (e) { return res.status(e.status || 400).json(require('../lib/api-errors').errorBody(e.message, e.field)); }
   const next = conns.update(db, row, input);
   audit(req, 'social_connection.update', { connection_id: row.id, name: next.name, secret_changed: input.secretChanged });
   res.json(conns.present(next));
@@ -131,7 +136,7 @@ router.get('/feeds/:id', (req, res) => {
 router.post('/feeds', (req, res) => {
   if (!requireEditor(req, res)) return;
   let input;
-  try { input = feeds.normaliseInput(db, req.organizationId, req.body); } catch (e) { return res.status(e.status || 400).json({ error: e.message }); }
+  try { input = feeds.normaliseInput(db, req.organizationId, req.body); } catch (e) { return res.status(e.status || 400).json(require('../lib/api-errors').errorBody(e.message, e.field)); }
   const n = db.prepare('SELECT COUNT(*) AS n FROM social_feeds WHERE workspace_id = ?').get(req.workspaceId).n;
   if (n >= 50) return res.status(400).json({ error: 'A workspace can have at most 50 social feeds.' });
   const row = feeds.create(db, req.workspaceId, req.user.id, input);
@@ -145,7 +150,7 @@ router.put('/feeds/:id', (req, res) => {
   if (!requireEditor(req, res)) return;
   const row = loadFeed(req, res); if (!row) return;
   let input;
-  try { input = feeds.normaliseInput(db, req.organizationId, req.body, row); } catch (e) { return res.status(e.status || 400).json({ error: e.message }); }
+  try { input = feeds.normaliseInput(db, req.organizationId, req.body, row); } catch (e) { return res.status(e.status || 400).json(require('../lib/api-errors').errorBody(e.message, e.field)); }
   const next = feeds.update(db, row, input);
   audit(req, 'social_feed.update', { feed_id: row.id, name: next.name });
   res.json(feeds.present(next, db));

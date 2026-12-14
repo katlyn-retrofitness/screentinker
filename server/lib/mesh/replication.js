@@ -120,16 +120,120 @@ const NOT_A_SECRET = Object.freeze({
 const ENC_VALUE_RE = /^enc:v1:/;
 const SECRET_KEY_RE = /(?:^|[_-])(?:token|secret|password|passwd|api[_-]?key|apikey|auth|authorization|bearer|credential|access[_-]?key)(?:$|[_-])|^(?:token|secret|password|apikey|authorization|bearer)$/i;
 
-function scrubJson(value) {
+/*
+ * Keys the name pattern catches that hold a SETTING, not a credential (QA verify6-7: a REST source's
+ * auth_type 'none' made every no-auth source count as "credentials removed" on export). Kept only
+ * while the value is a plain word such as none, bearer, header or basic; anything else under the
+ * name is still dropped. auth_header and auth_username stay dropped: they go with a secret.
+ */
+const SETTING_KEYS = Object.freeze({ auth_type: /^[a-z][a-z0-9_-]{0,31}$/i });
+// A secret-named key with nothing in it ('' or null) hides nothing, so it is left as it is and does
+// not mark the config as scrubbed. Any other value (a string, a number, an object) is dropped.
+const emptyValue = (v) => v === '' || v === null;
+const isSecretKey = (k, v) => {
+  if (!SECRET_KEY_RE.test(k) || emptyValue(v)) return false;
+  const setting = Object.prototype.hasOwnProperty.call(SETTING_KEYS, k) ? SETTING_KEYS[k] : null;
+  return !(setting && typeof v === 'string' && setting.test(v));
+};
+
+/*
+ * QA pass 7 verify7-6: a secret can sit in a URL too: a query such as "?api_key=...", a fragment
+ * such as "#access_token=...", or a "user:pass@" before the host. With { urls: true } every string value
+ * that is an http(s) or ws(s) URL loses the value of each query or fragment parameter whose name
+ * looks like a secret (the list below, or the key-name rule above), and its user:password, so the
+ * config counts as scrubbed. The parameter stays with an empty value ("?api_key="), which shows the
+ * operator where the key goes; a URL with nothing secret in it is left exactly as it was.
+ *
+ * Only data source configs are scrubbed this way (URL_SCRUB_TABLES): a replica never fetches a
+ * copied source (lib/data-sources/service.js), so nothing there needs the key. A widget's or kiosk
+ * page's URL is opened by the screen itself, and a replica serving it must keep it working.
+ */
+const URL_SECRET_PARAMS = new Set(['api_key', 'apikey', 'api-key', 'key', 'token', 'access_token', 'secret', 'password', 'sig', 'signature', 'auth']);
+const URL_VALUE_RE = /^(?:https?|wss?):\/\//i;
+const URL_SCRUB_TABLES = new Set(['data_sources']);
+const secretParam = (name, value) => URL_SECRET_PARAMS.has(String(name).toLowerCase()) ? value !== '' : isSecretKey(name, value);
+
+/* The query-like part of a fragment: "#a=1&b=2" or "#/route?a=1". Returns [prefix, query] or null. */
+function fragmentQuery(hash) {
+  const h = hash.startsWith('#') ? hash.slice(1) : hash;
+  const q = h.indexOf('?');
+  if (q >= 0) return [h.slice(0, q + 1), h.slice(q + 1)];
+  return h.includes('=') ? ['', h] : null;
+}
+
+/* Blank the secret parameters of one query string; returns the new string, or null when none. */
+function scrubParams(query) {
+  const params = new URLSearchParams(query);
+  let hit = false;
+  for (const [k, v] of [...params]) {
+    if (secretParam(k, v)) { params.set(k, ''); hit = true; }
+  }
+  return hit ? params.toString() : null;
+}
+
+/** A URL string without its secrets, or the same string when it has none (or is not a URL). */
+function scrubUrl(str) {
+  if (typeof str !== 'string' || !URL_VALUE_RE.test(str)) return str;
+  let u;
+  try { u = new URL(str); } catch { return str; }
+  let changed = false;
+  if (u.username || u.password) { u.username = ''; u.password = ''; changed = true; }
+  if (u.search) {
+    const q = scrubParams(u.search.slice(1));
+    if (q !== null) { u.search = q; changed = true; }
+  }
+  if (u.hash) {
+    const fq = fragmentQuery(u.hash);
+    const q = fq && scrubParams(fq[1]);
+    if (q !== null && q !== undefined) { u.hash = fq[0] + q; changed = true; }
+  }
+  return changed ? u.toString() : str;
+}
+
+/*
+ * The keys of a parsed config whose URL value had a secret taken out by scrubUrl (a secret-named
+ * parameter left empty), for the import's "enter the credentials again" (verify7-6). Top level and
+ * nested objects; the key path is returned as "a.b".
+ */
+function blankedUrlSecrets(obj, prefix = '') {
+  const out = [];
+  if (!obj || typeof obj !== 'object') return out;
+  for (const [k, v] of Object.entries(obj)) {
+    const name = prefix + k;
+    if (typeof v === 'string' && URL_VALUE_RE.test(v)) {
+      let u;
+      try { u = new URL(v); } catch { continue; }
+      const queries = [u.search.slice(1)];
+      const fq = u.hash && fragmentQuery(u.hash);
+      if (fq) queries.push(fq[1]);
+      const blank = queries.some((q) => [...new URLSearchParams(q)].some(([pk, pv]) => pv === '' && (URL_SECRET_PARAMS.has(pk.toLowerCase()) || SECRET_KEY_RE.test(pk))));
+      if (blank) out.push(name);
+    } else if (v && typeof v === 'object' && !Array.isArray(v)) out.push(...blankedUrlSecrets(v, name + '.'));
+  }
+  return out;
+}
+
+function scrubJson(value, { urls = false } = {}) {
   if (typeof value !== 'string' || value[0] !== '{') return value;
   let obj;
   try { obj = JSON.parse(value); } catch { return value; }
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return value;
   let changed = false;
+  // URL strings anywhere (lists included), only when asked for.
+  const urlIn = (arr) => {
+    for (let i = 0; i < arr.length; i++) {
+      const v = arr[i];
+      if (typeof v === 'string') { const s = scrubUrl(v); if (s !== v) { arr[i] = s; changed = true; } }
+      else if (Array.isArray(v)) urlIn(v);
+      else if (v && typeof v === 'object') walk(v);
+    }
+  };
   const walk = (o) => {
     for (const k of Object.keys(o)) {
       const v = o[k];
-      if ((typeof v === 'string' && ENC_VALUE_RE.test(v)) || SECRET_KEY_RE.test(k)) { delete o[k]; changed = true; }
+      if ((typeof v === 'string' && ENC_VALUE_RE.test(v)) || isSecretKey(k, v)) { delete o[k]; changed = true; }
+      else if (urls && typeof v === 'string') { const s = scrubUrl(v); if (s !== v) { o[k] = s; changed = true; } }
+      else if (urls && Array.isArray(v)) urlIn(v);
       else if (v && typeof v === 'object' && !Array.isArray(v)) walk(v);
     }
   };
@@ -137,11 +241,15 @@ function scrubJson(value) {
   return changed ? JSON.stringify(obj) : value;
 }
 
-/** The outbound projection of one row: blocklist already applied by the SELECT; JSON scrubbed here. */
-function scrubRow(row) {
+/**
+ * The outbound projection of one row: blocklist already applied by the SELECT; JSON scrubbed here.
+ * `table` decides whether URL secrets are scrubbed too (URL_SCRUB_TABLES).
+ */
+function scrubRow(row, table) {
   if (!row) return row;
+  const urls = URL_SCRUB_TABLES.has(table);
   for (const k of Object.keys(row)) {
-    if (typeof row[k] === 'string' && row[k][0] === '{') row[k] = scrubJson(row[k]);
+    if (typeof row[k] === 'string' && row[k][0] === '{') row[k] = scrubJson(row[k], { urls });
   }
   return row;
 }
@@ -154,7 +262,7 @@ const DEVICE_VOLATILE = Object.freeze([
   'status', 'last_heartbeat', 'ip_address', 'android_version', 'app_version', 'screen_width',
   'screen_height', 'reported_timezone', 'reported_utc', 'reported_at', 'client_version', 'platform',
   'contract_version', 'offline_reason', 'offline_reason_at', 'offline_detail', 'render_width',
-  'render_height', 'ota_status', 'ota_target_version', 'ota_attempts', 'ota_updated_at',
+  'render_height', 'ota_status', 'ota_target_version', 'ota_attempts', 'ota_updated_at', 'ota_failure', 'ota_failure_version', 'ota_failure_at',
   'ota_channel_served', 'reboot_last_date', 'accessibility_enabled', 'overlay_granted',
   'offline_alert_heartbeat', 'hardware_model', 'hardware_serial', 'hardware_os_version',
   'hardware_edid', 'capabilities', 'trigger_status', 'trigger_status_at', 'capture_mode',
@@ -404,7 +512,7 @@ function fetchRow(db, spec, rowId) {
   const where = pkCols(spec).map((c) => `${c} = ?`).join(' AND ');
   const key = parseRowId(spec, rowId);
   return scrubRow(db.prepare(`SELECT ${cols.join(', ')} FROM ${spec.table} WHERE ${where}`)
-    .get(...pkCols(spec).map((c) => key[c])) || null);
+    .get(...pkCols(spec).map((c) => key[c])) || null, spec.table);
 }
 
 /**
@@ -433,7 +541,7 @@ function snapshotPage(db, table, workspaceIds, after, limit = 500) {
     `SELECT ${cols.map((c) => `t.${c}`).join(', ')} FROM ${table} t
      WHERE ${wsExpr} IN (${marks})${afterClause}
      ORDER BY ${pks.map((c) => `t.${c}`).join(', ')} ASC LIMIT ?`
-  ).all(...params, lim).map(scrubRow);
+  ).all(...params, lim).map((r) => scrubRow(r, table));
   const last = rows.length
     ? (pks.length === 1 ? String(rows[rows.length - 1][pks[0]]) : JSON.stringify(pks.map((c) => rows[rows.length - 1][c])))
     : null;
@@ -451,7 +559,7 @@ function pruneLog(db, { floorSec = 7 * 86400, now = nowSec() } = {}) {
 }
 
 module.exports = {
-  TABLES, TABLE_BY_NAME, BLOCKLIST, SECRET_NAME_RE, NOT_A_SECRET, DEVICE_VOLATILE, scrubJson,
+  TABLES, TABLE_BY_NAME, BLOCKLIST, SECRET_NAME_RE, NOT_A_SECRET, DEVICE_VOLATILE, scrubJson, scrubUrl, scrubRow, URL_SCRUB_TABLES, blankedUrlSecrets,
   columnsFor, pkCols, parseRowId, workspaceIdSql,
   ensureTriggers, installedTriggers, replicationWanted, triggerSql,
   headRev, changesSince, snapshotPage, fetchRow, pruneLog,

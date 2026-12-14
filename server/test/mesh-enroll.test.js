@@ -251,6 +251,42 @@ test('the parent URL is validated before it becomes an outbound dial target', as
   } finally { await close(); cleanup(db); }
 });
 
+test('⚠️ a workspace admin\'s parent URL goes through the SSRF guard; the instance owner\'s does not', async () => {
+  // A listener on loopback that records whether anything reached it.
+  const http = require('node:http');
+  let hits = 0;
+  const hub = http.createServer((req, res) => { hits++; res.writeHead(400, { 'Content-Type': 'application/json' }); res.end('{"error":"internal says hi"}'); });
+  await new Promise((r) => hub.listen(0, '127.0.0.1', r));
+  const hubUrl = `http://127.0.0.1:${hub.address().port}`;
+  const db = freshDb();
+  seedWorkspaces(db);
+  const saved = { p: process.env.OUTBOUND_ALLOW_PRIVATE, h: process.env.OUTBOUND_ALLOW_HOSTS };
+  delete process.env.OUTBOUND_ALLOW_PRIVATE; delete process.env.OUTBOUND_ALLOW_HOSTS;
+  try {
+    let s = await serve(db, tech);
+    try {
+      for (const u of [hubUrl, 'http://169.254.169.254', 'http://10.0.0.5:8080']) {
+        const r = await post(s.base, '/api/mesh/uplink', { parentUrl: u, code: 'AAAAA-BBBBB', workspaceIds: ['w1'] });
+        assert.equal(r.status, 400, u);
+        const body = await r.json();
+        assert.match(body.error, /OUTBOUND_ALLOW_HOSTS/, u);
+        assert.doesNotMatch(body.error, /internal says hi/);
+      }
+      assert.equal(hits, 0, 'nothing on a private address was dialled for a workspace admin');
+    } finally { await s.close(); }
+    s = await serve(db, owner);
+    try {
+      const r = await post(s.base, '/api/mesh/uplink', { parentUrl: hubUrl, code: 'AAAAA-BBBBB', workspaceIds: ['w1'] });
+      assert.equal(r.status, 400);
+      assert.equal(hits, 1, 'the instance owner can still pair with a hub on the LAN');
+    } finally { await s.close(); }
+  } finally {
+    if (saved.p !== undefined) process.env.OUTBOUND_ALLOW_PRIVATE = saved.p;
+    if (saved.h !== undefined) process.env.OUTBOUND_ALLOW_HOSTS = saved.h;
+    await new Promise((r) => hub.close(r)); cleanup(db);
+  }
+});
+
 test('⚠️ CONSENT FROM BELOW is readable even with both flags off', async () => {
   /*
    * A node that HAS a parent must always be able to show its operator that it does and sever it. The
@@ -408,7 +444,8 @@ test('⚠️ the hand-built mesh_edges matches the real schema', () => {
     const { db: realDb } = require('../db/database');
     real = realDb.prepare('PRAGMA table_info(mesh_edges)').all().map((c) => c.name).sort();
   } finally {
-    process.env.DATA_DIR = prev;
+    // `process.env.X = undefined` stores the string "undefined" (config refuses it), so unset it.
+    if (prev === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = prev;
     for (const k of Object.keys(require.cache)) {
       if (k.includes('/db/database') || k.endsWith('/server/config.js')) delete require.cache[k];
     }
@@ -509,4 +546,104 @@ test('⚠️ the name a node introduces itself with is the one it was given', as
     const store = require('../lib/mesh/store');
     assert.equal(store.nodeName(db), 'Kenosha North');
   } finally { await close(); }
+});
+
+/*
+ * verify-1: a child that was disconnected, from either side, can link to the same hub again. The
+ * hub kept its side unrevoked when the child left (refused next time as "a cloned VM (undefined)"),
+ * and once the hub revoked it the UNIQUE (peer_node_id, direction) row blocked the new INSERT
+ * ("already connected here"). A genuine clone, the same identity on a second LIVE link, is still
+ * refused.
+ */
+async function serveHub(db) {
+  const app = express();
+  app.use(express.json());
+  const cfg = { ...CONFIG };
+  app.use('/api/mesh', meshEnroll(db, { requireAuth: (req, _res, next) => { req.user = owner; next(); }, config: cfg }));
+  app.use('/api/mesh', require('../routes/mesh')(db, { requireAuth: (req, _res, next) => { req.user = owner; next(); } }));
+  const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+  return { base: `http://127.0.0.1:${server.address().port}`, close: () => new Promise((r) => server.close(r)) };
+}
+const del = (base, p) => fetch(`${base}${p}`, { method: 'DELETE' });
+
+async function linkOnce(hub, child) {
+  const mint = await post(hub.base, '/api/mesh/pair/code',
+    { grant: ['health'], capabilities: ['consumes-telemetry'] }).then((r) => r.json());
+  assert.ok(mint.code, JSON.stringify(mint));
+  return post(child.base, '/api/mesh/uplink', { parentUrl: hub.base, code: mint.code, shareAllWorkspaces: true });
+}
+
+test('verify-1: a child that unlinks itself, or is removed by the hub, can link again; a live clone cannot', async () => {
+  const presence = require('../lib/mesh/link-presence');
+  presence._reset();
+  const hubDb = freshDb();
+  const childDb = freshDb();
+  // The hub API (routes/mesh.js) reads these on a remove; harmless empties here.
+  hubDb.exec('CREATE TABLE IF NOT EXISTS mesh_clients (id TEXT PRIMARY KEY, name TEXT, parent_client_id TEXT, created_at INTEGER)');
+  const hub = await serveHub(hubDb);
+  const child = await serve(childDb, owner);
+  const store = require('../lib/mesh/store');
+  const childId = store.ensureNodeIdentity(childDb);
+  const hubRow = () => hubDb.prepare("SELECT * FROM mesh_edges WHERE peer_node_id = ? AND direction = 'down'").get(childId);
+  const upRow = () => childDb.prepare("SELECT * FROM mesh_edges WHERE direction = 'up'").get();
+  try {
+    // 1. Link.
+    let r = await linkOnce(hub, child);
+    assert.equal(r.status, 200, JSON.stringify(await r.clone().json()));
+    const firstEdgeId = hubRow().id;
+
+    // 2. The child disconnects: the hub hears it and revokes its side.
+    r = await del(child.base, `/api/mesh/uplink/${upRow().id}`);
+    assert.equal(r.status, 200);
+    assert.equal((await r.json()).parentNotified, true, 'the hub was told');
+    assert.ok(hubRow().revoked_at, 'the hub side is revoked');
+    assert.equal(hubRow().token_hash, null, 'and its token no longer authenticates');
+
+    // 3. Re-link: same row, new token, live again.
+    r = await linkOnce(hub, child);
+    assert.equal(r.status, 200, JSON.stringify(await r.clone().json()));
+    assert.equal(hubRow().id, firstEdgeId, 'the old row is reused');
+    assert.equal(hubRow().revoked_at, null);
+    assert.equal(hubRow().token_hash, pairing.hashEdgeToken(upRow().up_token), 'the hub holds the new token');
+    assert.equal(hubDb.prepare("SELECT COUNT(*) n FROM mesh_edges WHERE direction='down'").get().n, 1);
+
+    // 4. The hub removes the child, then 5. re-link again. Nothing the old link agreed to carries over.
+    hubDb.prepare('UPDATE mesh_edges SET auto_forward = 1, peer_shares_upward = 1 WHERE id = ?').run(firstEdgeId);
+    r = await del(hub.base, `/api/mesh/links/${childId}`);
+    assert.equal(r.status, 200, JSON.stringify(await r.clone().json()));
+    assert.ok(hubRow().revoked_at);
+    r = await linkOnce(hub, child);
+    assert.equal(r.status, 200, JSON.stringify(await r.clone().json()));
+    assert.equal(hubRow().revoked_at, null);
+    assert.equal(hubRow().auto_forward, 0, 'no per-link choice is inherited');
+    assert.equal(hubRow().peer_shares_upward, 0);
+
+    // 6. The child went away without telling (crash): an unrevoked row with no socket re-links too.
+    r = await linkOnce(hub, child);
+    assert.equal(r.status, 200, JSON.stringify(await r.clone().json()));
+
+    // 7. A genuine clone: the same identity while its link is OPEN on the hub is refused, by name.
+    presence.socketUp(hubRow().id);
+    const tokenBefore = hubRow().token_hash;
+    r = await linkOnce(hub, child);
+    assert.equal(r.status, 400);
+    const err = (await r.json()).error;
+    assert.match(err, /cloned VM/);
+    assert.ok(err.includes(`(${hubRow().id})`), `names the edge, not "(undefined)": ${err}`);
+    assert.equal(hubRow().token_hash, tokenBefore, 'the live link is untouched');
+  } finally {
+    presence._reset();
+    await hub.close(); await child.close(); cleanup(hubDb); cleanup(childDb);
+  }
+});
+
+test('verify-1: /pair/leave needs the edge token and answers for an already revoked link', async () => {
+  const db = freshDb();
+  const { base, close } = await serve(db, owner);
+  try {
+    let r = await post(base, '/api/mesh/pair/leave', {});
+    assert.equal(r.status, 401);
+    r = await fetch(`${base}/api/mesh/pair/leave`, { method: 'POST', headers: { Authorization: 'Bearer nope' } });
+    assert.equal(r.status, 404);
+  } finally { await close(); cleanup(db); }
 });

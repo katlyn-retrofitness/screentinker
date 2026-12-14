@@ -19,7 +19,7 @@ const { resourceAccess, workspaceReachable } = require('../lib/tenancy');
 // already rejects workspace_viewer — the same check requireFleetWrite performs in routes/triggers.js.
 const { requireScope } = require('../middleware/apiToken');
 const { ALLOWED_COMMANDS, LOCAL_API_COMMANDS, deliverCommand, validateCommand, requireCommandScope } = require('../lib/device-command');
-const { stripDeviceSecrets, stripDeviceSecretsForList, stripSecretsForTokens, stripSecretsForReadOnly } = require('../lib/device-sanitize');
+const { stripDeviceSecrets, stripDeviceSecretsForList, stripSecretsForTokens, stripSecretsForReadOnly, deviceForResponse } = require('../lib/device-sanitize');
 const { layoutZones, orphanCountsByDevice } = require('../lib/zone-validate');
 const deviceSettings = require('../lib/device-settings'); // #150 delete+re-pair settings preservation
 const devicePreview = require('../lib/device-preview');
@@ -93,6 +93,13 @@ router.get('/', (req, res) => {
     // reboot needed, power, disk and temperature. The full report is on GET /:id.
     health_warnings: deviceHealth.healthWarnings(deviceHealth.parseStored(d.os_health), d.os_health_at, d),
     os_health: undefined,
+    // #1167: an APK update that cannot install (signed by another key), for the card's version line.
+    ota_failure_current: require('../lib/apk-ota-failure').currentFailure(d),
+    // QA verify-2: a screen a workspace import created, waiting for a player to take its place
+    // (POST /api/provision/pair with replaces_device_id; lib/import-adopt.js).
+    waiting_for_player: require('../lib/import-adopt').isWaitingForPlayer(d),
+    // QA pass 7: an offline screen that had a player, which a new player can replace from Add screen.
+    replaceable_offline: require('../lib/import-adopt').isReplaceableOffline(d),
   })));
 });
 
@@ -418,7 +425,7 @@ router.post('/config-copy', requireScope('full'), (req, res) => {
   for (const id of ids) applyAccessSwitches(io, prev[id]);
   const fresh = (id) => {
     const d = db.prepare('SELECT * FROM devices WHERE id = ?').get(id);
-    return d ? { ...stripSecretsForTokens(stripDeviceSecrets(d), req.viaToken), tags: parseTags(d.tags) } : null;
+    return d ? deviceForResponse(d, req.viaToken) : null;
   };
   res.json({ success: true, mode: v.mode, classes: result.classes, from: fresh(v.from.id), to: fresh(v.to.id), pushed: pushed.length });
 });
@@ -515,6 +522,11 @@ router.get('/:id', (req, res) => {
                      ORDER BY g.priority DESC, g.created_at ASC, g.id ASC LIMIT 1`)
           .get(req.params.id, resolved.playlist_id)?.name || null
       : null;
+  // A wall panel plays the wall's content, not its own playlist (the playlist and layout writes refuse
+  // it), so the page names the wall and links to it. Null when it is not a panel.
+  device.wall_name = device.wall_id
+    ? db.prepare('SELECT name FROM video_walls WHERE id = ?').get(device.wall_id)?.name || null
+    : null;
 
   /*
    * CORPORATE: head office's playlist plays here (or head office turned the screen off). The UI
@@ -681,7 +693,10 @@ router.get('/:id', (req, res) => {
   const os_health = dh.parseStored(device.os_health);
   const health_warnings = dh.healthWarnings(os_health, device.os_health_at, telemetry[0] || null);
   const os_update_effective = dh.effectiveOsUpdate(db, device);
-  res.json({ ...stripDeviceSecrets(device), tags: parseTags(device.tags), group_ids: groupIdsByDevice([device.id])[device.id] || [], local_weather: require('../lib/local-conditions').readingFor(device), capabilities, edid, telemetry, os_health, health_warnings, os_update_effective, diagnostic_logs_latest, screenshot, assignments, active_layout_zones, resolved_layout, playlist_status, playlist_has_published, uptimeData, statusLog, deviceEvents, ...mirrorFields(device) });
+  // Each security finding's deferral state (lib/os-risk.js): accepted, snoozed, overdue or pending.
+  let os_risk = null;
+  try { os_risk = require('../lib/os-risk').deviceRisk(db, device, health_warnings, req); } catch (_) { os_risk = null; }
+  res.json({ ...stripDeviceSecrets(device), tags: parseTags(device.tags), group_ids: groupIdsByDevice([device.id])[device.id] || [], local_weather: require('../lib/local-conditions').readingFor(device), capabilities, edid, telemetry, os_health, health_warnings, os_update_effective, os_risk, platform_family: playerCapabilities.platformFamily(device), ota_failure_current: require('../lib/apk-ota-failure').currentFailure(device), diagnostic_logs_latest, screenshot, assignments, active_layout_zones, resolved_layout, playlist_status, playlist_has_published, uptimeData, statusLog, deviceEvents, ...mirrorFields(device) });
 });
 
 /*
@@ -959,6 +974,20 @@ router.get('/:id/zone-overrides', (req, res) => {
   res.json({ overrides: own, from_groups: inherited });
 });
 
+/*
+ * The main zone of the layout this screen plays, for the Simple view's "replace the pictures"
+ * (lib/zone-overrides.js mainZoneForDevice): that zone changes through this screen's own zone
+ * playlist, and the rest of the layout stays. { reason } when there is no such zone.
+ */
+router.get('/:id/main-zone', (req, res) => {
+  const r = reachableDevice(req, res, 'ids');
+  if (!r) return;
+  let out = null;
+  try { out = require('../lib/zone-overrides').mainZoneForDevice(db, req.params.id); } catch (e) { out = { reason: 'error' }; }
+  if (!out) return res.status(404).json({ error: 'Device not found' });
+  res.json(out);
+});
+
 router.put('/:id/zone-overrides/:zoneId', (req, res) => {
   const device = checkDeviceOwnership(req, res);
   if (!device) return;
@@ -992,7 +1021,7 @@ router.put('/:id', (req, res) => {
   const device = checkDeviceOwnership(req, res);
   if (!device) return;
 
-  const { name, notes, timezone, orientation, background_color, default_content_id, layout_id, ota_enabled, ota_beta, reboot_schedule, live_video_enabled, tags, screen_profile, ignore_battery, native_video, preview_mode, remote_enabled, terminal_enabled, os_update_policy, os_update_time, preload_mode } = req.body;
+  const { name, notes, timezone, orientation, background_color, default_content_id, layout_id, ota_enabled, ota_beta, reboot_schedule, live_video_enabled, tags, screen_profile, ignore_battery, native_video, preview_mode, remote_enabled, terminal_enabled, os_update_policy, os_update_time, h264_copies, preload_mode } = req.body;
   // Who may take a picture of this screen (lib/device-preview.js): auto, manual or off.
   let previewMode;
   if (preview_mode !== undefined) {
@@ -1095,6 +1124,12 @@ router.put('/:id', (req, res) => {
   // travels in the playlist payload, so it is pushed below like orientation.
   if (native_video !== undefined) {
     updates.push('native_video = ?'); values.push(native_video ? 1 : 0);
+  }
+  // #1174: play AV1/VP9/HEVC videos from an H.264 copy (lib/video-variants.js stampH264). It changes
+  // what the screen is sent, so it is pushed below like native_video, and logged when it changes.
+  const h264Copies = h264_copies === undefined ? undefined : (h264_copies && h264_copies !== '0' ? 1 : 0);
+  if (h264Copies !== undefined) {
+    updates.push('h264_copies = ?'); values.push(h264Copies);
   }
   if (previewMode !== undefined) {
     updates.push('preview_mode = ?'); values.push(previewMode);
@@ -1297,7 +1332,10 @@ router.put('/:id', (req, res) => {
      * one until it next reconnected. Push now (or queue for an offline screen). The group push
      * above already sent this screen a fresh payload when dynOps is set.
      */
-    const payloadFields = [orientation, timezoneValue, background_color, default_content_id, layout_id, native_video, preload_mode];
+    if (h264Copies !== undefined && h264Copies !== (Number(device.h264_copies) === 1 ? 1 : 0)) {
+      try { logActivity(req.user.id, 'device_h264_copies', h264Copies ? 'H.264 copies for AV1/VP9/HEVC videos on' : 'H.264 copies for AV1/VP9/HEVC videos off', device.id, getClientIp(req), device.workspace_id); } catch (_) { /* never fail the change over its log line */ }
+    }
+    const payloadFields = [orientation, timezoneValue, background_color, default_content_id, layout_id, native_video, preload_mode, h264Copies];
     if (!dynOps.length && payloadFields.some((v) => v !== undefined)) {
       groupRules.pushTo(req.app.get('io'), [req.params.id]);
     }
@@ -1307,6 +1345,8 @@ router.put('/:id', (req, res) => {
   }
 
   const updated = db.prepare('SELECT * FROM devices WHERE id = ?').get(req.params.id);
+  // The Device schema's shape, as GET /:id gives it: tags a list, the resolved capability set.
+  updated.capabilities = playerCapabilities.capabilitiesFor(updated);
   updated.tags = parseTags(updated.tags);
   if (dynOps.length) updated.groups_changed = dynOps.map((o) => ({ group_id: o.group.id, name: o.group.name, op: o.op }));
   // ⚠️ stripDeviceSecrets only removes device_token. GET /:id additionally calls
@@ -1724,6 +1764,13 @@ router.post('/:id/settings-pin', (req, res) => {
 
   // Deliberately NOT logging the PIN itself.
   console.log(`[settings-pin] device ${req.params.id} pin ${req.body && req.body.rotate ? 'rotated' : 'set'} by user ${req.user.id} (delivered=${delivered})`);
+  // Same rule as the trigger and local API secrets: the PIN goes back to a person at the dashboard,
+  // never to an API token. A write-scoped integration could otherwise rotate it and learn the code
+  // that opens every screen's settings menu.
+  if (req.viaToken) {
+    return res.json({ success: true, delivered, secret_set: true,
+      note: 'the PIN is not returned to API tokens; read it from the dashboard' });
+  }
   res.json({ success: true, settings_pin: pin, delivered });
 });
 

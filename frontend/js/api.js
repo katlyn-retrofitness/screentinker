@@ -50,7 +50,26 @@ export function requestError(status, body) {
       if (needed.every((k) => vars[k])) msg = t(key, vars);
     }
   }
+  // #1153: a member group made this area view only for this person. Their language, not the
+  // server's English; readonly-banner.js listens for the event and shows it once.
+  const readOnly = status === 403 && code === 'area_read_only';
+  if (readOnly) {
+    // QA pass 8 fresh8-3: name the area (its sidebar name), since the refused write may start on a
+    // page the person can edit (Submit for review on a playlist is judged by the item's own area).
+    const navKey = b.area === 'dashboard' ? 'nav.displays' : `nav.${b.area}`;
+    const label = typeof b.area === 'string' && translate ? translate(navKey) : navKey;
+    msg = label && label !== navKey
+      ? uiText('api.err.area_read_only_named', '{area} is view-only for you, so this was not saved. Ask a workspace admin if you need to change it.', { area: label })
+      : uiText('api.err.area_read_only', 'This area is view-only for you.');
+  }
+  // QA pass 5: the pairing limit says how long to wait (server.js provisionLimiter, retry_after seconds).
+  if (status === 429 && code === 'PAIR_RATE_LIMITED' && Number.isFinite(Number(b.retry_after))) {
+    msg = uiText('api.err.pair_rate_limited', 'Too many pairing attempts. Wait {seconds} seconds, then try again.', { seconds: Math.max(1, Math.ceil(Number(b.retry_after))) });
+  }
   const err = Object.assign(new Error(msg), { status, code, body: b });
+  if (readOnly && typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent('st:area-read-only', { detail: { area: b.area || null, message: msg } }));
+  }
   /*
    * 3.0: a plan limit is a moment to explain, not just an error. The upgrade prompt
    * (components/plan-nudges.js) listens for this and calls preventDefault() when it takes over —
@@ -452,7 +471,7 @@ export const api = {
     const text = await res.text();
     let body = null;
     try { body = text ? JSON.parse(text) : null; } catch (e) { body = null; }
-    if (!res.ok) throw new Error((body && body.error) || uiText('api.err.upload_failed_status', 'Upload failed ({status})', { status: res.status }));
+    if (!res.ok) throw requestError(res.status, { ...(body && typeof body === 'object' ? body : {}), error: (body && body.error) || uiText('api.err.upload_failed_status', 'Upload failed ({status})', { status: res.status }) });
     return body;
   },
 
@@ -492,9 +511,13 @@ export const api = {
   clearPip: (id, pipId) => request('/pip/clear', { method: 'POST', body: JSON.stringify({ device_id: id, pip_id: pipId || undefined }) }),
 
   // Provisioning
-  pairDevice: (pairing_code, name) => request('/provision/pair', {
+  // opts.replaces_device_id: take the place of an imported screen waiting for a player (QA verify-2).
+  pairDevice: (pairing_code, name, opts) => request('/provision/pair', {
     method: 'POST',
-    body: JSON.stringify({ pairing_code, name, browser_timezone: browserTimezone() })
+    body: JSON.stringify({ pairing_code, name, browser_timezone: browserTimezone(),
+      ...(opts && opts.replaces_device_id ? { replaces_device_id: opts.replaces_device_id } : {}),
+      // QA pass 7: replacing an offline screen that had a player removes it, so it is confirmed.
+      ...(opts && opts.confirm_replace ? { confirm_replace: true } : {}) })
   }),
 
   // Content
@@ -619,7 +642,11 @@ export const api = {
   retryContentTvCopies: (id) => request(`/content/${id}/tv-copies/retry`, { method: 'POST' }),
   // Optional high-resolution image-as-video variant status.
   getContentImageAsVideoStatus: (id) => request(`/content/${id}/image-as-video-status`),
+  retryContentImageAsVideo: (id) => request(`/content/${id}/image-as-video/retry`, { method: 'POST' }),
   setContentPrerotated: (id, on) => request(`/content/${id}`, { method: 'PUT', body: JSON.stringify({ video_prerotated: on ? 1 : 0 }) }),
+  // QA pass 9: rename a tag across the library and its smart playlists; which smart playlists use tags.
+  renameTag: (from, to) => request('/content/tags/rename', { method: 'POST', body: JSON.stringify({ from, to }) }),
+  tagUsage: (tags) => request('/content/tags/usage?' + [].concat(tags || []).map((tg) => 'tag=' + encodeURIComponent(tg)).join('&')),
   batchTagContent: (ids, add, remove) => request('/content/batch/tags', {
     method: 'POST',
     body: JSON.stringify({ ids, ...(add && add.length ? { add } : {}), ...(remove && remove.length ? { remove } : {}) })
@@ -820,9 +847,22 @@ export const api = {
   createGroup: (name, color) => request('/groups', { method: 'POST', body: JSON.stringify({ name, color }) }),
   updateGroup: (id, data) => request(`/groups/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
   // OS updates across the workspace (routes/os-updates.js): the overview and the workspace default.
+  // Member groups that hide dashboard pages (routes/member-groups.js), active workspace.
+  getMemberGroups: () => request('/member-groups'),
+  createMemberGroup: (body) => request('/member-groups', { method: 'POST', body: JSON.stringify(body) }),
+  updateMemberGroup: (id, body) => request('/member-groups/' + encodeURIComponent(id), { method: 'PUT', body: JSON.stringify(body) }),
+  deleteMemberGroup: (id) => request('/member-groups/' + encodeURIComponent(id), { method: 'DELETE' }),
   getOsUpdates: () => request('/os-updates'),
   setWorkspaceOsUpdate: (body) => request('/os-updates/workspace', { method: 'PUT', body: JSON.stringify(body) }),
+  // Snooze and formal risk acceptance of OS security findings (lib/os-risk.js).
+  snoozeOsFinding: (body) => request('/os-updates/risk/snoozes', { method: 'POST', body: JSON.stringify(body) }),
+  endOsSnooze: (id) => request('/os-updates/risk/snoozes/' + encodeURIComponent(id), { method: 'DELETE' }),
+  getOsRiskAcceptances: () => request('/os-updates/risk/acceptances'),
+  acceptOsRisk: (confirm) => request('/os-updates/risk/acceptances', { method: 'POST', body: JSON.stringify({ confirm }) }),
+  setOsRiskSettings: (body) => request('/os-updates/risk/settings', { method: 'PUT', body: JSON.stringify(body) }),
   // #1094 zone overrides: a screen or group plays its own playlist in one zone of the layout.
+  // The main zone of the layout a screen plays, for the Simple view's Replace (lib/zone-overrides.js).
+  getDeviceMainZone: (deviceId) => request(`/devices/${encodeURIComponent(deviceId)}/main-zone`),
   getDeviceZoneOverrides: (deviceId) => request(`/devices/${encodeURIComponent(deviceId)}/zone-overrides`),
   setDeviceZoneOverride: (deviceId, zoneId, playlist_id) => request(`/devices/${encodeURIComponent(deviceId)}/zone-overrides/${encodeURIComponent(zoneId)}`, { method: 'PUT', body: JSON.stringify({ playlist_id }) }),
   clearDeviceZoneOverride: (deviceId, zoneId) => request(`/devices/${encodeURIComponent(deviceId)}/zone-overrides/${encodeURIComponent(zoneId)}`, { method: 'DELETE' }),
@@ -936,11 +976,13 @@ export const api = {
   totpStatus: () => request('/auth/totp/status'),
   // Unlink an instance-wide SSO provider. The new password is required in the same call:
   // the account must never sit between credentials.
-  ssoUnlink: (password) => request('/auth/oidc/unlink', { method: 'POST', body: JSON.stringify({ password }) }),
+  // Ends the account's other sessions and hands this one a fresh token (keepSession).
+  ssoUnlink: (password) => request('/auth/oidc/unlink', { method: 'POST', body: JSON.stringify({ password }) }).then(keepSession),
   // Returns { url } to navigate to. Fetched rather than navigated to, because the session is
   // a bearer token and a top-level navigation cannot carry one.
   ssoLinkStart: (slug) => request(`/auth/oidc/${encodeURIComponent(slug)}/link/start`),
-  totpSetup: () => request('/auth/totp/setup', { method: 'POST' }),
+  // Asks for presence: the current password, or (no password) a recent sign-in.
+  totpSetup: (password) => request('/auth/totp/setup', { method: 'POST', body: JSON.stringify(password ? { password } : {}) }),
   // 3.0: these end every other session server-side and hand THIS one a fresh token (keepSession).
   totpEnable: (code) => request('/auth/totp/enable', { method: 'POST', body: JSON.stringify({ code }) }).then(keepSession),
   totpDisable: (code) => request('/auth/totp/disable', { method: 'POST', body: JSON.stringify({ code }) }).then(keepSession),
@@ -1011,6 +1053,9 @@ export const api = {
   // #965: an org admin changing the address of a person the organization's own SSO signs in.
   // #970: an organization member's role (org_member / org_admin), and taking someone out of the organization.
   setOrganizationMemberRole: (orgId, userId, role) => request(`/organizations/${encodeURIComponent(orgId)}/members/${encodeURIComponent(userId)}/role`, { method: 'PUT', body: JSON.stringify({ role }) }),
+  // fresh7-1: every API token of the organization's workspaces, for its owner and admins (read and revoke only).
+  getOrgTokens: (orgId) => request(`/organizations/${encodeURIComponent(orgId)}/tokens`),
+  revokeOrgToken: (orgId, tokenId) => request(`/organizations/${encodeURIComponent(orgId)}/tokens/${encodeURIComponent(tokenId)}`, { method: 'DELETE' }),
   removeOrganizationMember: (orgId, userId) => request(`/organizations/${encodeURIComponent(orgId)}/members/${encodeURIComponent(userId)}`, { method: 'DELETE' }),
   changeMemberEmail: (orgId, userId, email) => request(`/organizations/${encodeURIComponent(orgId)}/members/${encodeURIComponent(userId)}/email`, { method: 'PUT', body: JSON.stringify({ email }) }),
   getWorkspaceInvites: (id) => request(`/workspaces/${id}/invites`),
@@ -1153,6 +1198,8 @@ export const api = {
   adminSetStatusDebug: (enabled) => request('/admin/status-debug', { method: 'PUT', body: JSON.stringify({ enabled }) }),
   adminGetVideoVariants: () => request('/admin/video-variants'),
   adminSetVideoVariants: (settings) => request('/admin/video-variants', { method: 'PUT', body: JSON.stringify(settings) }),
+  adminGetImageAsVideo: () => request('/admin/image-as-video'),
+  adminRetryImageAsVideo: () => request('/admin/image-as-video/retry', { method: 'POST' }),
   adminGetScreenShare: () => request('/admin/screen-share'),
   adminSetScreenShare: (maxPresenters) => request('/admin/screen-share', { method: 'PUT', body: JSON.stringify({ max_presenters: maxPresenters }) }),
   // Opt-in install statistics. GET returns { state, payload, last_report } — payload is the exact

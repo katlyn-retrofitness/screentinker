@@ -159,6 +159,43 @@ function pruneActivityLog(days = 90) {
 const AUDITED_METHODS = ['POST', 'PUT', 'PATCH', 'DELETE'];
 
 /*
+ * POST routes that change nothing: they only compute or fetch an answer for the page (a live sign
+ * preview after every keystroke, the update check each time Platform > System opens). Auditing them
+ * filled the activity log with "created signs/preview" rows that were not changes at all.
+ *
+ * ⚠️ AN EXPLICIT LIST, NOT A GUESS FROM THE PATH. A route whose name says "preview" or "test" can
+ * still have an effect (an alert channel test sends a real message, a data source test fetches a
+ * URL the user typed), and those stay audited. Each key is the matched route, method + mount +
+ * route path exactly as Express reports it; test/activity-non-mutating.test.js checks that every
+ * entry still names a real POST route. A 5xx on one of these is still audited (above).
+ */
+const NON_MUTATING_POSTS = new Set([
+  'POST /api/signs/preview',
+  'POST /api/admin/check-update',
+  'POST /api/news-feeds/preview',
+  'POST /api/playlists/smart-preview',
+  'POST /api/groups/rules-preview',
+  'POST /api/accessibility/check/sign',
+  'POST /api/widgets/preview',
+  'POST /api/widgets/preview-session',
+  'POST /api/widgets/cloud-doc/check',
+  // The template form's live preview (400 ms after every keystroke) and an HTML bundle's Open
+  // preview: both mint an in-memory preview token and write nothing to the database.
+  'POST /api/templates/installed/:catalog/:id/preview',
+  'POST /api/content/:id/bundle-preview',
+  // Device-authenticated reads in server.js (QA pass 8 fresh8-4): a web player asks for its audio
+  // guide QR on every boot and once a minute while a guide item plays, and a player offers its
+  // screen to go2rtc for a live view. Neither writes anything; each wrote a "created device" row.
+  // POST /api/device/exit stays audited: it records the device's offline reason.
+  'POST /api/device/audio-guide',
+  'POST /api/devices/:id/live/publish',
+]);
+function routeKey(req) {
+  if (!req.route || typeof req.route.path !== 'string') return null;
+  return `${req.method} ${req.baseUrl || ''}${req.route.path}`;
+}
+
+/*
  * Should this finished request become an audit row?
  *
  * Successes: yes, unchanged — that is the audit trail.
@@ -184,6 +221,7 @@ function shouldAudit(req, res) {
   if (!AUDITED_METHODS.includes(req.method)) return false;
   // A 5xx is OUR fault. Keep it whoever triggered it — that is the row worth having.
   if (res.statusCode >= 500) return true;
+  if (NON_MUTATING_POSTS.has(routeKey(req))) return false;
   // Everything else must belong to someone. An anonymous caller cannot write here.
   if (req.user?.id) return true;
   return !!knownDeviceId(req);
@@ -207,6 +245,24 @@ function knownDeviceId(req) {
 }
 
 /*
+ * The screen a logged request is about, for the row's device_id. req.params.id is a SCREEN only on
+ * the screens mount: elsewhere it is a workspace, a playlist, a content id, and a workspace id in
+ * device_id made role changes look like something done to a screen. So :deviceId, the screens
+ * mount's :id (taken as is: after a DELETE the row is gone), or another id only when it names a
+ * screen that exists. Only ever a string: the column is TEXT and a caller can send anything.
+ */
+function rowDeviceId(req) {
+  const str = (v) => (typeof v === 'string' && v ? v.slice(0, 100) : null);
+  if (str(req.params?.deviceId)) return str(req.params.deviceId);
+  if (/^\/api\/devices(\/|$)/.test(req.baseUrl || '') && str(req.params?.id)) return str(req.params.id);
+  for (const v of [req.params?.id, req.body?.device_id]) {
+    const id = str(v);
+    if (id && knownDeviceId({ params: { id } })) return id;
+  }
+  return null;
+}
+
+/*
  * Express middleware to auto-log API mutations.
  *
  * ⚠️ HOOKS res.on('finish'), NOT res.json.
@@ -220,15 +276,27 @@ function knownDeviceId(req) {
  * Everything it reads (req.user, req.params, req.body, req.route) is still populated at finish;
  * the response object is done, the request object is not.
  */
+/*
+ * verify5-4: a route that writes its OWN named event for what the request did (automation:
+ * emergency_raised, data_source.create, release:playlist) marks the request, and the generic row is
+ * then left out, so Activity lists the action once. The named row is the record: it carries the
+ * details the request row cannot (which alert, which data source). Only a success is covered: a
+ * 5xx still gets its request row with the status, and a route that did not write its event (a
+ * refusal) never marks.
+ */
+const COVERED = Symbol('activity.coveredByNamedEvent');
+function namedEventCovers(req) {
+  if (req && typeof req === 'object') req[COVERED] = true;
+}
+
 function activityLogger(req, res, next) {
   res.on('finish', () => {
     try {
       if (!shouldAudit(req, res)) return;
+      if (req[COVERED] && res.statusCode < 500) return;
       const action = `${req.method} ${req.baseUrl || ''}${req.route?.path || req.path}`;
       const userId = req.user?.id;
-      // Only ever a string: the column is TEXT and a caller can send an object or an array here.
-      const rawDevice = req.params?.id || req.params?.deviceId || req.body?.device_id;
-      const deviceId = typeof rawDevice === 'string' ? rawDevice.slice(0, 100) : null;
+      const deviceId = rowDeviceId(req);
       // The summary is a convenience; the row is the record. A summary that cannot be built is left out.
       let details = null;
       try { details = summarizeAction(req); } catch { details = null; }
@@ -269,4 +337,4 @@ function summarizeAction(req) {
   return parts.join(', ') || null;
 }
 
-module.exports = { logActivity, getActivity, pruneActivityLog, activityLogger, getClientIp, auditDropCount };
+module.exports = { logActivity, getActivity, pruneActivityLog, activityLogger, getClientIp, auditDropCount, NON_MUTATING_POSTS, namedEventCovers };

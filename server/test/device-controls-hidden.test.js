@@ -144,6 +144,9 @@ function render(device, telemetry) {
     // test/device-health.test.js and the api.test.js round trip. Stubbed for the same reason.
     renderHealthCard: () => '',
     osUpdateEffectiveText: () => '',
+    // #1167: the APK update failure line on the App version card, covered in test/apk-ota-failure.test.js
+    // and the api.test.js round trip. A status line, not a control.
+    apkFailureLine: () => '',
     // The Health tab (components/device-health.js): rendered once before the template, and its
     // tab mark. Empty here, so the tab is not offered, as for a player with no report.
     healthCardHtml: render.healthCardHtml || '',
@@ -163,11 +166,21 @@ function render(device, telemetry) {
     // platform-dependent, covered in test/playlist-layout-routes.test.js.
     activeLayoutIdOf: (d) => (d && d.layout_id) || null,
     layoutSourceNote: () => '',
+    // Same again for the video wall panel notice: not platform-dependent, covered in
+    // test/device-wall-panel-notice.test.js.
+    wallPanelNotice: () => '',
     localStorage: { getItem: () => null, setItem: () => {} },
     // "Preload the next item" (docs/player-preload.md). Mirrors preloadSupported() in
     // device-detail.js: Android, the web player family and the native players, through the stubs
     // above. The label is wording only, covered in test/device-preload-mode.test.js.
     PRELOAD_STAGES: ['off', 'images', 'all'],
+    // #1174: the codecs the player reported it cannot decode, shown under the H.264 copies switch.
+    // The page's own function, evaluated from the source, so the fixed-names-only rule is what runs.
+    reportedMissingCodecs: (() => {
+      const i = SRC.indexOf('function reportedMissingCodecs(');
+      const end = SRC.indexOf('\n}\n', i) + 2;
+      return vm.runInNewContext(`(${SRC.slice(i, end)})`);
+    })(),
     preloadSupported: (d) => sandbox.isAndroidDevice(d) || sandbox.isNativeDevice(d) || sandbox.isWebDevice(d)
       || sandbox.isBrightSignDevice(d) || String((d && d.platform) || '').toLowerCase().includes('vega'),
     preloadStandardLabel: () => 'device.preload.standard',
@@ -555,11 +568,11 @@ test('the two genuinely Android-only keys are not offered elsewhere', () => {
   for (const [name, dev] of [['brightsign', BRIGHTSIGN], ['tizen', TIZEN], ['web', WEB]]) {
     const html = render(dev);
     assert.ok(!html.includes('KEYCODE_APP_SWITCH'), `${name} must not offer Recents`);
-    assert.ok(!html.includes("_sendCmd('settings')"), `${name} must not offer Settings`);
+    assert.ok(!html.includes('data-remote-cmd="settings"'), `${name} must not offer Settings`);
   }
   const android = render({ ...ANDROID_FULL, tier: 2 });
   assert.ok(android.includes('KEYCODE_APP_SWITCH'), 'Android keeps Recents');
-  assert.ok(android.includes("_sendCmd('settings')"), 'Android keeps Settings');
+  assert.ok(android.includes('data-remote-cmd="settings"'), 'Android keeps Settings');
 });
 
 test('the keys that DO work off Android are still rendered everywhere', () => {
@@ -771,7 +784,7 @@ test('a Pi is never offered the Android-only bootstraps', () => {
   assert.equal(has(html, 'deviceOwnerBtn'), false, 'no device-owner QR');
   assert.equal(has(html, 'enableSystemCaptureBtn'), false, 'no MediaProjection');
   assert.equal(html.includes('KEYCODE_APP_SWITCH'), false, 'no Recents');
-  assert.equal(html.includes("_sendCmd('settings')"), false, 'no Android settings activity');
+  assert.equal(html.includes('data-remote-cmd="settings"'), false, 'no Android settings activity');
   // Even if a Pi build ever reported something in android_version.
   const odd = render({ ...PI, android_version: 'Linux 6.6.31' });
   assert.equal(has(odd, 'deviceOwnerBtn'), false);
@@ -862,7 +875,7 @@ test('a Windows player is never offered the Android-only bootstraps', () => {
     assert.equal(has(html, 'deviceOwnerBtn'), false, 'no device-owner QR');
     assert.equal(has(html, 'enableSystemCaptureBtn'), false, 'no MediaProjection');
     assert.equal(html.includes('KEYCODE_APP_SWITCH'), false, 'no Recents');
-    assert.equal(html.includes("_sendCmd('settings')"), false, 'no Android settings activity');
+    assert.equal(html.includes('data-remote-cmd="settings"'), false, 'no Android settings activity');
   }
   const style = padStyle(render(WIN));
   assert.ok(style && !style.includes('pointer-events:none'), 'the key pad is not locked behind a tier it cannot earn');

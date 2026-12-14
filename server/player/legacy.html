@@ -462,7 +462,9 @@ const PLAYER_I18N = {
     share_guest: "guest",
     share_connecting: "Connecting to {name}\u2026",
     share_code_title: "Share your screen here",
-    share_code_hint: "Go to {url} and enter"
+    share_code_hint: "Go to {url} and enter",
+    // A wall panel plays the wall's content, so "assign something to this screen" would be wrong.
+    wall_nothing_assigned: "This screen is part of a video wall with nothing assigned yet."
   },
   es: {
     web_player: "Reproductor web",
@@ -499,7 +501,8 @@ const PLAYER_I18N = {
     share_guest: "invitado",
     share_connecting: "Conectando con {name}\u2026",
     share_code_title: "Comparta su pantalla aqu\xED",
-    share_code_hint: "Vaya a {url} e introduzca"
+    share_code_hint: "Vaya a {url} e introduzca",
+    wall_nothing_assigned: "Esta pantalla forma parte de un videowall que a\xFAn no tiene nada asignado."
   },
   fr: {
     web_player: "Lecteur web",
@@ -536,7 +539,8 @@ const PLAYER_I18N = {
     share_guest: "invit\xE9",
     share_connecting: "Connexion \xE0 {name}\u2026",
     share_code_title: "Partagez votre \xE9cran ici",
-    share_code_hint: "Allez sur {url} et saisissez"
+    share_code_hint: "Allez sur {url} et saisissez",
+    wall_nothing_assigned: "Cet \xE9cran fait partie d\u2019un mur vid\xE9o auquel rien n\u2019est encore attribu\xE9."
   },
   de: {
     web_player: "Web-Player",
@@ -573,7 +577,8 @@ const PLAYER_I18N = {
     share_guest: "Gast",
     share_connecting: "Verbindung mit {name} wird hergestellt\u2026",
     share_code_title: "Teilen Sie hier Ihren Bildschirm",
-    share_code_hint: "\xD6ffnen Sie {url} und geben Sie ein"
+    share_code_hint: "\xD6ffnen Sie {url} und geben Sie ein",
+    wall_nothing_assigned: "Dieser Bildschirm geh\xF6rt zu einer Videowand, der noch nichts zugewiesen ist."
   },
   pt: {
     web_player: "Player web",
@@ -610,7 +615,8 @@ const PLAYER_I18N = {
     share_guest: "convidado",
     share_connecting: "Conectando a {name}\u2026",
     share_code_title: "Compartilhe sua tela aqui",
-    share_code_hint: "Acesse {url} e digite"
+    share_code_hint: "Acesse {url} e digite",
+    wall_nothing_assigned: "Esta tela faz parte de um videowall que ainda n\xE3o tem nada atribu\xEDdo."
   }
 };
 const PLAYER_LANG = (() => {
@@ -722,6 +728,12 @@ const HOST = (() => {
       setTimeout(() => {
         try {
           if (typeof attractHostKey === "function") attractHostKey(d.key);
+        } catch (e) {
+        }
+      }, 0);
+      setTimeout(() => {
+        try {
+          if (typeof stForwardKeyToSlides === "function") stForwardKeyToSlides(d.keyCode | 0);
         } catch (e) {
         }
       }, 0);
@@ -2458,6 +2470,119 @@ function mediaFailureSkip(el, label, src, mayAdvance = true) {
   console.error("[media] ".concat(label, " failed (").concat(detail, ") src=").concat(src));
   if (mayAdvance) scheduleAdvance(nextItem, 3e3);
 }
+const NO_PICTURE_AFTER_S = 1;
+const NO_PICTURE_REPORT_MS = 10 * 60 * 1e3;
+const noPictureSrcs = /* @__PURE__ */ new Set();
+const noPictureReported = /* @__PURE__ */ new Map();
+function isPictureVideoItem(item) {
+  const m = String(item && item.mime_type || "");
+  return m.indexOf("video/") === 0 && ["video/youtube", "video/hls", "video/rtsp", "video/hdmi-in"].indexOf(m) === -1;
+}
+function videoPlaysOutsidePage() {
+  try {
+    if (typeof ON_BRIGHTSIGN !== "undefined" && ON_BRIGHTSIGN) return true;
+    return !!(typeof window !== "undefined" && window.__STNative);
+  } catch (e) {
+    return false;
+  }
+}
+function videoHasNoPicture(video) {
+  return !!video && !video.error && video.readyState >= 2 && !(video.videoWidth > 0) && !(video.videoHeight > 0);
+}
+function reportNoPicture(item, src) {
+  const key = String(item && (item.content_id || item.id) || src);
+  const now = Date.now();
+  if (noPictureReported.has(key) && now - noPictureReported.get(key) < NO_PICTURE_REPORT_MS) return;
+  noPictureReported.set(key, now);
+  const name = String(item && (item.filename || item.name) || "").slice(0, 200);
+  try {
+    if (typeof emitDeviceEvent === "function") emitDeviceEvent("playback_error", "no_picture", name || null);
+  } catch (e) {
+  }
+}
+function armNoPictureGuard(video, item, src, onFail) {
+  if (!video || !isPictureVideoItem(item) || videoPlaysOutsidePage()) return false;
+  const fail = (why) => {
+    if (video.__stFailed) return;
+    video.__stFailed = true;
+    noPictureSrcs.add(src);
+    try {
+      video.pause();
+    } catch (e) {
+    }
+    console.error("[media] video has no picture (".concat(why, "; this player cannot decode its video track) - skipped: ").concat(src));
+    reportNoPicture(item, src);
+    try {
+      if (onFail) onFail();
+    } catch (e) {
+    }
+  };
+  if (noPictureSrcs.has(src)) {
+    setTimeout(() => fail("known from an earlier loop"), 0);
+    return true;
+  }
+  const check = () => {
+    if (video.__stFailed) {
+      video.removeEventListener("timeupdate", check);
+      return;
+    }
+    const d = Number(video.duration);
+    const after = isFinite(d) && d > 0 ? Math.min(NO_PICTURE_AFTER_S, d / 2) : NO_PICTURE_AFTER_S;
+    if (!((Number(video.currentTime) || 0) >= after)) return;
+    video.removeEventListener("timeupdate", check);
+    if (videoHasNoPicture(video)) fail("readyState=".concat(video.readyState, " videoWidth=0 at ").concat((Number(video.currentTime) || 0).toFixed(1), "s"));
+  };
+  video.addEventListener("timeupdate", check);
+  return true;
+}
+const VIDEO_STALL_POLL_MS = 5e3;
+const VIDEO_STALL_FLOOR_MS = 3e4;
+const VIDEO_STALL_CAP_MS = 12e4;
+const VIDEO_STARTUP_FLOOR_MS = 6e4;
+function videoStallLimitMs(video, item, started) {
+  const d = Number(video && video.duration);
+  let ms = isFinite(d) && d > 0 ? d * 1e3 : (Number(item && item.duration_sec) || 0) * 1e3;
+  ms = Math.min(VIDEO_STALL_CAP_MS, Math.max(VIDEO_STALL_FLOOR_MS, ms));
+  return started ? ms : Math.max(ms, VIDEO_STARTUP_FLOOR_MS);
+}
+function videoDeliberatelyHeld(video) {
+  return !!(typeof screenIsOff !== "undefined" && screenIsOff || typeof talkDucking !== "undefined" && talkDucking || typeof shareDucking !== "undefined" && shareDucking || video && video.paused && video.__stUserPaused || typeof document !== "undefined" && document.hidden);
+}
+function armVideoStallWatchdog(video, item, src, isCurrent) {
+  let lastT = Number(video.currentTime) || 0, maxRs = -1, maxBuf = -1, started = false, quietSince = Date.now();
+  const bufferedEnd = () => {
+    try {
+      const b = video.buffered;
+      return b && b.length ? b.end(b.length - 1) : 0;
+    } catch (e) {
+      return 0;
+    }
+  };
+  const timer = setInterval(() => {
+    if (video.__stFailed || video.ended || !isCurrent()) {
+      clearInterval(timer);
+      return;
+    }
+    const now = Date.now();
+    const t = Number(video.currentTime) || 0;
+    const rs = Number(video.readyState) || 0;
+    const buf = bufferedEnd();
+    const moved = t !== lastT;
+    if (moved) started = true;
+    if (moved || rs > maxRs || buf > maxBuf || videoDeliberatelyHeld(video)) quietSince = now;
+    lastT = t;
+    if (rs > maxRs) maxRs = rs;
+    if (buf > maxBuf) maxBuf = buf;
+    const limit = videoStallLimitMs(video, item, started);
+    if (now - quietSince < limit) return;
+    clearInterval(timer);
+    if (video.__stFailed) return;
+    video.__stFailed = true;
+    console.error("[media] video stalled (no progress for ".concat(Math.round((now - quietSince) / 1e3), "s, ") + "".concat(started ? "after it started" : "never started", "; readyState=").concat(rs, " networkState=").concat(video.networkState, " ") + "currentTime=".concat(t.toFixed(1), ") src=").concat(src));
+    scheduleAdvance(nextItem, 0);
+  }, VIDEO_STALL_POLL_MS);
+  return timer;
+}
 const UNKNOWN_ITEM_HOLD_MS = 15e3;
 function isRenderableItem(item) {
   return !!(item && (item.widget_id || item.mime_type === BUNDLE_MIME || item.mime_type === "video/youtube" || typeof item.mime_type === "string" && (item.mime_type.startsWith("video/") || item.mime_type.startsWith("image/") || item.mime_type.startsWith("audio/"))));
@@ -3166,6 +3291,7 @@ function generateBrowserFingerprint() {
   return salt ? hw + "-" + salt.slice(0, 16) : hw;
 }
 let offlinePlayOpen = null;
+let liveFullPlay = null;
 let offlinePlayFlushing = false;
 const OFFLINE_PLAY_KEY = "st_offline_plays" + LINK_SUFFIX;
 const offlineQueueAvailable = typeof OfflinePlayQueue === "function";
@@ -4480,7 +4606,13 @@ function connect(serverUrl) {
       case "KEYCODE_DPAD_CENTER":
       case "KEYCODE_ENTER":
         if (video) {
-          video.paused ? video.play() : video.pause();
+          if (video.paused) {
+            video.__stUserPaused = false;
+            video.play();
+          } else {
+            video.__stUserPaused = true;
+            video.pause();
+          }
         }
         break;
       case "KEYCODE_VOLUME_UP":
@@ -5649,7 +5781,8 @@ function declaredCapabilities() {
     const shell = typeof ON_BRIGHTSIGN !== "undefined" && ON_BRIGHTSIGN || typeof HOST !== "undefined" && !!HOST && !ios;
     if (rtc && !shell) caps.push("remote.screen_share");
     if (rtc && !shell && SS.tiles === true) caps.push("remote.screen_share_tiles");
-    if (!shell || campaignOnWebos()) caps.push("layout.campaign");
+    const campaignOk = !(typeof ON_BRIGHTSIGN !== "undefined" && ON_BRIGHTSIGN) && (!(typeof HOST !== "undefined" && !!HOST) || campaignOnWebos());
+    if (campaignOk) caps.push("layout.campaign");
   } catch (e) {
   }
   if (typeof triggerStats === "object" && triggerStats.listeners && triggerStats.listeners.http) {
@@ -5657,6 +5790,11 @@ function declaredCapabilities() {
   }
   if (typeof triggerStats === "object" && triggerStats.listeners && triggerStats.listeners.udp) {
     caps.push("trigger.udp");
+  }
+  try {
+    const mvc = typeof missingVideoCodecs === "function" ? missingVideoCodecs() : null;
+    if (mvc && mvc.length) caps.push("playback.missing_video_codecs");
+  } catch (e) {
   }
   try {
     if (typeof transitionRuntimeReady === "function" && transitionRuntimeReady()) {
@@ -5713,6 +5851,34 @@ function declaredCapabilities() {
   } catch (e) {
   }
   return caps;
+}
+function missingVideoCodecs() {
+  try {
+    if (typeof videoPlaysOutsidePage === "function" && videoPlaysOutsidePage()) return null;
+    if (typeof document === "undefined") return null;
+    const v = typeof newVideoElement === "function" ? newVideoElement() : null;
+    if (!v || typeof v.canPlayType !== "function") return null;
+    const MS = typeof window !== "undefined" ? window.MediaSource : null;
+    const yes = (type) => {
+      try {
+        if (v.canPlayType(type)) return true;
+      } catch (e) {
+      }
+      try {
+        return !!(MS && typeof MS.isTypeSupported === "function" && MS.isTypeSupported(type));
+      } catch (e) {
+        return false;
+      }
+    };
+    const probes = {
+      av1: ['video/mp4; codecs="av01.0.05M.08"', 'video/webm; codecs="av01.0.05M.08"'],
+      hevc: ['video/mp4; codecs="hvc1.1.6.L93.B0"', 'video/mp4; codecs="hev1.1.6.L93.B0"'],
+      vp9: ['video/webm; codecs="vp9"', 'video/webm; codecs="vp09.00.10.08"', 'video/mp4; codecs="vp09.00.10.08"']
+    };
+    return Object.keys(probes).filter((k) => !probes[k].some(yes));
+  } catch (e) {
+    return null;
+  }
 }
 function hostPackageVersion() {
   try {
@@ -5855,6 +6021,11 @@ function register() {
     }
   }
   data.capabilities = declaredCapabilities();
+  try {
+    const mvc = missingVideoCodecs();
+    if (mvc) data.missing_video_codecs = mvc;
+  } catch (e) {
+  }
   data.contract_version = "v4";
   data.fingerprint = generateBrowserFingerprint();
   data.hw_fingerprint = generateHardwareFingerprint();
@@ -6659,7 +6830,7 @@ function handlePlaylistUpdate(data) {
   if (playlist.length === 0) {
     if (!renderDefaultContent()) {
       teardownCurrentMedia();
-      showStatus("Waiting for content...");
+      showStatus(wallConfig ? _t("wall_nothing_assigned") : "Waiting for content...");
     }
     isPlaying = false;
     return;
@@ -6670,6 +6841,7 @@ function handlePlaylistUpdate(data) {
     const survivor = playlist.findIndex((x) => identityOf(x) === oldAnchorId);
     currentIndex = survivor !== -1 ? survivor : 0;
     isPlaying = true;
+    hideStatus();
     renderContent(playlist[currentIndex]);
     return;
   }
@@ -6746,6 +6918,91 @@ function soloFit(item) {
 }
 function shouldLogPlay(item) {
   return !item || item.log_play !== 0;
+}
+function playItemName(a) {
+  if (!a) return null;
+  const h = a.widget_type === "cap_alert" && typeof a.alert_headline === "string" ? a.alert_headline.trim() : "";
+  if (h) return ("Emergency alert: " + h).slice(0, 200);
+  return a.filename || a.widget_name || a.title || null;
+}
+var zonePlayDivs;
+function zonePlaySet() {
+  return zonePlayDivs || (zonePlayDivs = /* @__PURE__ */ new Set());
+}
+function endZonePlay(div) {
+  if (!div) return;
+  if (div.__stZonePlayLoop) {
+    clearTimeout(div.__stZonePlayLoop);
+    div.__stZonePlayLoop = null;
+  }
+  zonePlaySet().delete(div);
+  const open = div.__stZonePlay;
+  if (!open) return;
+  div.__stZonePlay = null;
+  if (!(socket == null ? void 0 : socket.connected)) return;
+  try {
+    socket.emit("device:play-event", {
+      device_id: config.deviceId,
+      event: "play_end",
+      content_id: open.content_id,
+      widget_id: open.widget_id,
+      zone_id: open.zone_id,
+      completed: true
+    });
+  } catch (e) {
+  }
+}
+function endZonePlays() {
+  for (const div of [...zonePlaySet()]) endZonePlay(div);
+}
+function zoneLogShow(div, a, zoneId, layoutId, rotates) {
+  endZonePlay(div);
+  if (PREVIEW_MODE || !a || !shouldLogPlay(a) || a.mime_type === "application/x-st-hold") return;
+  if (rotates === false) {
+    const loop = () => {
+      const st = div.closest ? div.closest(".campaign-stage") : null;
+      const left = st && st.__stStepEndsAt ? st.__stStepEndsAt - Date.now() : Infinity;
+      if (left < 500 && left > -5e3) {
+        div.__stZonePlayLoop = setTimeout(loop, Math.max(0, left) + 150);
+        return;
+      }
+      zoneLogShow(div, a, zoneId, layoutId, false);
+    };
+    div.__stZonePlayLoop = setTimeout(loop, Math.max(1, Number(a.duration_sec) || 10) * 1e3);
+    zonePlaySet().add(div);
+  }
+  if (!(socket == null ? void 0 : socket.connected)) return;
+  try {
+    socket.emit("device:play-event", {
+      device_id: config.deviceId,
+      event: "play_start",
+      content_id: a.content_id || null,
+      widget_id: a.widget_id || null,
+      content_name: playItemName(a),
+      duration_sec: a.duration_sec || null,
+      zone_id: zoneId || null,
+      layout_id: layoutId || null
+    });
+    div.__stZonePlay = { content_id: a.content_id || null, widget_id: a.widget_id || null, zone_id: zoneId || null };
+    zonePlaySet().add(div);
+  } catch (e) {
+  }
+}
+function endLiveFullPlay() {
+  const open = liveFullPlay;
+  liveFullPlay = null;
+  if (!open || !(socket == null ? void 0 : socket.connected)) return;
+  try {
+    socket.emit("device:play-event", {
+      device_id: config.deviceId,
+      event: "play_end",
+      content_id: open.content_id,
+      widget_id: open.widget_id,
+      content_name: open.content_name,
+      completed: false
+    });
+  } catch (e) {
+  }
 }
 function nextActiveIndex(from) {
   try {
@@ -6895,6 +7152,7 @@ function playCurrentItem() {
   }
   if (typeof campaignActive === "function" && campaignActive()) return;
   if (!playlist.length || !Number.isFinite(currentIndex)) {
+    if (typeof endLiveFullPlay === "function") endLiveFullPlay();
     teardownCurrentMedia();
     if (typeof updateAudioGuideQR === "function") updateAudioGuideQR(null);
     stopSlideVo();
@@ -6918,19 +7176,22 @@ function playCurrentItem() {
     offlinePlayOpen = {
       content_id: item.content_id || null,
       widget_id: item.widget_id || null,
-      content_name: item.filename || item.widget_name || item.title || null,
+      content_name: playItemName(item),
       started_at: Math.floor(Date.now() / 1e3)
     };
   }
-  if ((socket == null ? void 0 : socket.connected) && (!wallConfig || wallConfig.is_leader) && shouldLogPlay(item)) {
+  if (typeof endLiveFullPlay === "function") endLiveFullPlay();
+  const zonedStage = typeof layout !== "undefined" && !!(layout && layout.zones && layout.zones.length > 1 && !wallConfig);
+  if ((socket == null ? void 0 : socket.connected) && (!wallConfig || wallConfig.is_leader) && shouldLogPlay(item) && !zonedStage) {
     socket.emit("device:play-event", {
       device_id: config.deviceId,
       event: "play_start",
       content_id: item.content_id || null,
       widget_id: item.widget_id || null,
-      content_name: item.filename || item.widget_name || item.title || null,
+      content_name: playItemName(item),
       duration_sec: item.duration_sec || null
     });
+    if (typeof liveFullPlay !== "undefined") liveFullPlay = { content_id: item.content_id || null, widget_id: item.widget_id || null, content_name: playItemName(item) };
   }
   renderContent(item);
   if (PREVIEW_MODE) postPreviewState();
@@ -6983,6 +7244,7 @@ function nextItem() {
       completed: true
     });
   }
+  if (typeof liveFullPlay !== "undefined") liveFullPlay = null;
   const idx = commitNextIndex(currentIndex);
   clearLookahead();
   if (idx === -1) {
@@ -7287,6 +7549,7 @@ function teardownCurrentMedia(keep) {
     pendingWidgetSwap = null;
   }
   clearZoneTimers();
+  if (typeof endZonePlays === "function") endZonePlays();
   zoneState = null;
   stopWallZones();
   const container = document.getElementById("playerContainer");
@@ -7512,7 +7775,6 @@ function warmNextVideo(it) {
       v.style.cssText = "position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;left:-9999px";
       if (res.blob) revokeBlobOnEmptied(v, res.url);
       v.src = res.url;
-      v.load();
       document.body.appendChild(v);
       warm.el = v;
       warm.url = res.url;
@@ -7547,10 +7809,6 @@ function takeVideoWarm(key) {
     return null;
   }
   videoWarm = null;
-  try {
-    w.el.remove();
-  } catch (e) {
-  }
   return w;
 }
 function mountImage(img, item) {
@@ -7628,12 +7886,16 @@ function releaseWipeBitmap(src) {
   } catch (e) {
   }
 }
-function fitToCanvas(src, w, h) {
+function fitToCanvas(src, w, h, backdrop, into) {
   const cap = vegaWipeSize(w, h);
-  const c = document.createElement("canvas");
-  c.width = cap.w;
-  c.height = cap.h;
+  const c = into || document.createElement("canvas");
+  if (c.width !== cap.w) c.width = cap.w;
+  if (c.height !== cap.h) c.height = cap.h;
   const cx = c.getContext("2d");
+  if (backdrop) {
+    cx.fillStyle = backdrop;
+    cx.fillRect(0, 0, cap.w, cap.h);
+  } else if (into) cx.clearRect(0, 0, cap.w, cap.h);
   const iw = src.naturalWidth || src.videoWidth || src.width;
   const ih = src.naturalHeight || src.videoHeight || src.height;
   const fit = src.style && src.style.objectFit || "contain";
@@ -7644,6 +7906,18 @@ function fitToCanvas(src, w, h) {
   const s = fit === "cover" ? Math.max(cap.w / iw, cap.h / ih) : Math.min(cap.w / iw, cap.h / ih);
   cx.drawImage(src, (cap.w - iw * s) / 2, (cap.h - ih * s) / 2, iw * s, ih * s);
   return c;
+}
+function wipeBackdrop() {
+  try {
+    const els = [document.getElementById("playerContainer"), document.body];
+    for (let i = 0; i < els.length; i++) {
+      if (!els[i]) continue;
+      const b = getComputedStyle(els[i]).backgroundColor;
+      if (b && b !== "transparent" && !/^rgba\(.*,\s*0\)$/.test(b)) return b;
+    }
+  } catch (e) {
+  }
+  return "#000";
 }
 let glTx = null, glTxAbort = null;
 function getGlTransition() {
@@ -7668,7 +7942,7 @@ function getGlTransition() {
     return null;
   }
 }
-function runGlWipe(fromFrame, toTex, t, dwellMs, onStart, mount, hardCut) {
+function runGlWipe(fromFrame, toTex, t, dwellMs, onStart, mount, hardCut, live) {
   const effect = t.effects[Math.floor(Math.random() * t.effects.length)];
   const src = effect && shaderSource(effect.shader);
   if (!src) {
@@ -7693,15 +7967,38 @@ function runGlWipe(fromFrame, toTex, t, dwellMs, onStart, mount, hardCut) {
   }
   const w = geo.w, h = geo.h;
   const cap = vegaWipeSize(w, h);
-  let raf = 0, startTs = 0, done = false, deadline = 0;
+  const backdrop = typeof wipeBackdrop === "function" ? wipeBackdrop() : null;
+  let raf = 0, startTs = 0, done = false, deadline = 0, liveCanvas = null;
+  const stopLive = () => {
+    if (!live) return;
+    try {
+      live.pause();
+    } catch (e) {
+    }
+    live = null;
+  };
+  const refreshLive = () => {
+    if (!live || live.readyState < 2 || !live.videoWidth) return;
+    const t0 = Date.now();
+    try {
+      liveCanvas = fitToCanvas(live, w, h, backdrop, liveCanvas);
+      renderer.setTo(liveCanvas);
+    } catch (e) {
+      stopLive();
+      return;
+    }
+    if (Date.now() - t0 > 30) stopLive();
+  };
   const finish = () => {
     if (done) return;
     done = true;
     if (raf) cancelAnimationFrame(raf);
     if (deadline) clearTimeout(deadline);
     if (glTxAbort === finish) glTxAbort = null;
+    live = null;
     mount();
     canvas.style.display = "none";
+    releaseWipeBitmap(liveCanvas);
     if (typeof onVega === "function" && onVega()) {
       try {
         const blank = document.createElement("canvas");
@@ -7724,8 +8021,8 @@ function runGlWipe(fromFrame, toTex, t, dwellMs, onStart, mount, hardCut) {
     canvas.style.transform = geo.transform;
     canvas.style.transformOrigin = geo.transformOrigin;
     renderer.resize(cap.w, cap.h);
-    fromTex = fitToCanvas(fromFrame, geo.w, geo.h);
-    toCanvas = fitToCanvas(toTex, geo.w, geo.h);
+    fromTex = fitToCanvas(fromFrame, geo.w, geo.h, backdrop);
+    toCanvas = fitToCanvas(toTex, geo.w, geo.h, backdrop);
     renderer.setFrom(fromTex);
     renderer.setTo(toCanvas);
     renderer.setShader(src);
@@ -7750,6 +8047,7 @@ function runGlWipe(fromFrame, toTex, t, dwellMs, onStart, mount, hardCut) {
     if (renderer.lost) return finish();
     if (!startTs) startTs = ts;
     const p = Math.min(1, (ts - startTs) / durMs);
+    refreshLive();
     if (!renderer.render(p, effect.params)) return finish();
     if (p >= 1) return finish();
     raf = requestAnimationFrame(frame);
@@ -7831,6 +8129,9 @@ function wireSoloVideoPlayback(video, item, src, opts) {
     if (!video.loop && o.mayAdvance) nextItem();
   };
   video.onerror = () => mediaFailureSkip(video, "video", src, o.mayAdvance);
+  if (typeof armNoPictureGuard === "function") armNoPictureGuard(video, item, src, () => {
+    if (o.mayAdvance && playlist.length > 1) scheduleAdvance(nextItem, 3e3);
+  });
   video.onloadeddata = () => {
     console.log("[wall/audio] video loaded file=" + item.filename + " role=" + (o.role || "solo") + " muted=" + video.muted + " volume=" + video.volume);
   };
@@ -7855,6 +8156,10 @@ function wireSoloVideoPlayback(video, item, src, opts) {
       });
     }
   }, 2e3);
+  if (o.mayAdvance && typeof armVideoStallWatchdog === "function" && typeof renderSeq !== "undefined") {
+    const seq = renderSeq;
+    armVideoStallWatchdog(video, item, src, () => renderSeq === seq && !!video.getAttribute("src") && (typeof document === "undefined" || document.contains(video)));
+  }
 }
 function audioCard(item) {
   const card = document.createElement("div");
@@ -8045,6 +8350,7 @@ function renderVideoBuffered(item) {
       video.pause();
       video.removeAttribute("src");
       video.load();
+      if (warmed && video.parentNode) video.parentNode.removeChild(video);
     } catch (e) {
     }
   };
@@ -8066,7 +8372,8 @@ function renderVideoBuffered(item) {
   attachSubtitleTrack(video, item);
   video.muted = true;
   video.loop = playlist.length === 1;
-  video.style.cssText = "width:100%;height:100%;object-fit:".concat(soloFit(item), ";background:transparent");
+  const mountCss = "width:100%;height:100%;object-fit:".concat(soloFit(item), ";background:transparent");
+  video.style.cssText = warmed && video.parentNode ? "position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;left:-9999px;object-fit:".concat(soloFit(item)) : mountCss;
   let done = false, watchdog = null;
   const mountVideo = () => {
     if (stale()) {
@@ -8080,6 +8387,7 @@ function renderVideoBuffered(item) {
     const c = document.getElementById("playerContainer");
     teardownCurrentMedia();
     c.style.display = "block";
+    video.style.cssText = mountCss;
     c.appendChild(video);
     currentVideoEl = video;
     const followerNow = !!(wallConfig && !wallConfig.is_leader || groupSync);
@@ -8109,9 +8417,13 @@ function renderVideoBuffered(item) {
       }
     }
     if (from && to) {
-      try {
-        video.pause();
-      } catch (e) {
+      const left = (video.duration || 0) - (video.currentTime || 0);
+      const keepPlaying = !isFinite(video.duration) || left > (t.durationMs + 500) / 1e3;
+      if (!keepPlaying) {
+        try {
+          video.pause();
+        } catch (e) {
+        }
       }
       runGlWipe(
         from,
@@ -8123,7 +8435,9 @@ function renderVideoBuffered(item) {
         },
         // onStart: video advance is driven by 'ended', not a dwell timer
         mountVideo,
-        mountVideo
+        mountVideo,
+        // mount AND hardCut both mount+resume the real video
+        keepPlaying ? video : null
       );
     } else {
       mountVideo();
@@ -8600,6 +8914,7 @@ function refreshZoneWidget(div, a) {
 }
 function renderZones(container, defaultItem, prev) {
   if (!prev) clearZoneTimers();
+  if (typeof endLiveFullPlay === "function") endLiveFullPlay();
   const validZoneIds = new Set(layout.zones.map((z) => z.id));
   const fallbackZone = layout.zones.reduce(
     (a, b) => (b.width_percent || 0) * (b.height_percent || 0) > (a.width_percent || 0) * (a.height_percent || 0) ? b : a,
@@ -8659,9 +8974,14 @@ function renderZones(container, defaultItem, prev) {
       div = document.createElement("div");
       div.className = "zone";
       div.style.cssText = "left:".concat(zone.x_percent, "%;top:").concat(zone.y_percent, "%;width:").concat(zone.width_percent, "%;height:").concat(zone.height_percent, "%;z-index:").concat(zone.z_index || 0);
+      if (zone.is_main === true || Number(zone.is_main) === 1) div.setAttribute("data-st-main", "1");
       container.appendChild(div);
     }
     next.zones[zone.id] = { sig, baseSig, div, items };
+    if (typeof zoneLogShow === "function") {
+      const layoutId = layout && layout.id;
+      div.__stOnShow = (a, rotates) => zoneLogShow(div, a, zone.id, layoutId, rotates);
+    }
     showZoneItem(zone, div, items, 0);
   });
   if (prev) {
@@ -8672,6 +8992,7 @@ function renderZones(container, defaultItem, prev) {
         delete zoneTimers[id];
       }
       const div = prev.zones[id].div;
+      if (typeof endZonePlay === "function") endZonePlay(div);
       div.__stYtToken = (div.__stYtToken || 0) + 1;
       if (div.__stYtSafety) {
         clearTimeout(div.__stYtSafety);
@@ -8787,13 +9108,13 @@ function showZoneItem(zone, div, items, index, timers = zoneTimers) {
   const a = items[index % items.length];
   div.__stIdx = index % items.length;
   div.__stItem = a;
+  const multi = items.length > 1 || items.some((it) => it.schedules && it.schedules.length || it.play_from || it.play_until || it.play_when);
   if (div.__stOnShow) {
     try {
-      div.__stOnShow(a);
+      div.__stOnShow(a, multi);
     } catch (e) {
     }
   }
-  const multi = items.length > 1 || items.some((it) => it.schedules && it.schedules.length || it.play_from || it.play_until || it.play_when);
   const advance = () => showZoneItem(zone, div, items, index + 1, timers);
   if (a.mime_type === "application/x-st-hold") {
     if (a.remote_url === "hold://freeze") {
@@ -8989,6 +9310,12 @@ function showZoneItem(zone, div, items, index, timers = zoneTimers) {
       video.onerror = advance;
       timers[zone.id] = setTimeout(advance, dur + 5e3);
     }
+    if (typeof armNoPictureGuard === "function") armNoPictureGuard(video, a, src, () => {
+      if (multi) {
+        if (timers[zone.id]) clearTimeout(timers[zone.id]);
+        timers[zone.id] = setTimeout(advance, 3e3);
+      }
+    });
     host.appendChild(video);
     try {
       const p = video.play();
@@ -9088,34 +9415,38 @@ function campaignNextAllowed(from) {
   }
   return -1;
 }
-function campaignLogPlay(a, zoneId, layoutId) {
-  if (PREVIEW_MODE || !a || !shouldLogPlay(a) || !(socket == null ? void 0 : socket.connected)) return;
+var campaignOpenLayout;
+function campaignEndLayout() {
+  const open = campaignOpenLayout;
+  campaignOpenLayout = null;
+  if (!open || !(socket == null ? void 0 : socket.connected)) return;
   try {
-    socket.emit("device:play-event", {
-      device_id: config.deviceId,
-      event: "play_start",
-      content_id: a.content_id || null,
-      widget_id: a.widget_id || null,
-      content_name: a.filename || a.widget_name || a.title || null,
-      duration_sec: a.duration_sec || null,
-      zone_id: zoneId || null,
-      layout_id: layoutId || null
-    });
+    socket.emit("device:play-event", { device_id: config.deviceId, event: "layout_end", layout_id: open.layout_id });
   } catch (e) {
   }
 }
 function campaignLogLayout(s) {
+  campaignEndLayout();
   if (PREVIEW_MODE || !s || s.log_play === 0 || !(socket == null ? void 0 : socket.connected)) return;
   try {
+    const layoutId = s.layout_id || s.layout && s.layout.id || null;
     socket.emit("device:play-event", {
       device_id: config.deviceId,
       event: "layout_start",
-      layout_id: s.layout_id || s.layout && s.layout.id || null,
+      layout_id: layoutId,
       content_name: s.layout && s.layout.name || null,
       duration_sec: s.duration_sec || null
     });
+    if (layoutId) campaignOpenLayout = { layout_id: layoutId };
   } catch (e) {
   }
+}
+function endStagePlays(stage) {
+  if (!stage) return;
+  stage.querySelectorAll(".zone").forEach((d) => {
+    d.__stOnShow = null;
+    endZonePlay(d);
+  });
 }
 function releaseStage(stage, timers) {
   for (const k in timers || {}) {
@@ -9125,6 +9456,7 @@ function releaseStage(stage, timers) {
     }
   }
   if (!stage) return;
+  endStagePlays(stage);
   stage.querySelectorAll("video").forEach((v) => {
     try {
       destroyHls(v);
@@ -9196,6 +9528,7 @@ function runCampaignStep(from) {
   const idx = campaignNextAllowed(from);
   if (idx === -1) {
     if (prev) releaseStage(prev.stage, prev.timers);
+    campaignEndLayout();
     campaignRun = { idx: from, stage: null, timers: {}, gen, timer: setTimeout(() => runCampaignStep(from), 3e4) };
     if (!renderDefaultContent()) showNothingScheduled();
     return;
@@ -9209,9 +9542,11 @@ function runCampaignStep(from) {
     campaignRun = kept;
     prev.stage.dataset.step = String(idx);
     campaignLogLayout(s);
+    const keptMs = Math.max(1, Number(s.duration_sec) || 10) * 1e3;
+    prev.stage.__stStepEndsAt = Date.now() + keptMs;
     kept.timer = setTimeout(() => {
       if (campaignRun === kept) runCampaignStep(idx + 1);
-    }, Math.max(1, Number(s.duration_sec) || 10) * 1e3);
+    }, keptMs);
     const nxtKept = campaignNextAllowed(idx + 1);
     preloadCampaignStep(nxtKept === -1 || campaignLayoutSig(campaign.steps[nxtKept]) === sig ? null : campaign.steps[nxtKept]);
     if (PREVIEW_MODE) {
@@ -9222,6 +9557,8 @@ function runCampaignStep(from) {
     }
     return;
   }
+  if (prev && prev.stage) endStagePlays(prev.stage);
+  campaignEndLayout();
   const stage = document.createElement("div");
   stage.className = "campaign-stage";
   stage.dataset.step = String(idx);
@@ -9245,12 +9582,14 @@ function runCampaignStep(from) {
       div.className = "zone";
       div.dataset.zone = zone.id;
       div.style.cssText = "position:absolute;left:".concat(zone.x_percent, "%;top:").concat(zone.y_percent, "%;width:").concat(zone.width_percent, "%;height:").concat(zone.height_percent, "%;z-index:").concat(zone.z_index || 0, ";overflow:hidden");
-      div.__stOnShow = (a) => campaignLogPlay(a, zone.id, layoutId);
+      if (zone.is_main === true || Number(zone.is_main) === 1) div.setAttribute("data-st-main", "1");
+      div.__stOnShow = (a, rotates) => zoneLogShow(div, a, zone.id, layoutId, rotates);
       stage.appendChild(div);
       showZoneItem(zone, div, items, 0, timers);
     }
     campaignLogLayout(s);
     durMs = Math.max(1, Number(s.duration_sec) || 10) * 1e3;
+    stage.__stStepEndsAt = Date.now() + durMs;
     run.timer = setTimeout(advance, durMs);
   } else {
     const a = s.item;
@@ -9261,7 +9600,7 @@ function runCampaignStep(from) {
     div.style.cssText = "position:absolute;top:0;right:0;bottom:0;left:0;overflow:hidden";
     stage.appendChild(div);
     showZoneItem(zone, div, [a], 0, timers);
-    campaignLogPlay(a, null, null);
+    zoneLogShow(div, a, null, null);
     const isVideo = typeof a.mime_type === "string" && a.mime_type.startsWith("video/") && a.mime_type !== "video/youtube" && a.mime_type !== "video/hls";
     durMs = Math.max(1, Number(a.duration_sec) || 10) * 1e3;
     const v = isVideo ? div.querySelector("video") : null;
@@ -9296,6 +9635,7 @@ function startCampaign(c) {
     advanceTimer = null;
   }
   teardownCurrentMedia();
+  if (typeof endLiveFullPlay === "function") endLiveFullPlay();
   campaign = { steps: c.steps, sig: campaignSig(c) };
   isPlaying = true;
   document.getElementById("setupScreen").style.display = "none";
@@ -9308,6 +9648,7 @@ function stopCampaign() {
     releaseStage(campaignRun.stage, campaignRun.timers);
   }
   document.querySelectorAll("#playerContainer > .campaign-stage").forEach((el) => releaseStage(el, null));
+  campaignEndLayout();
   campaignPreloads = [];
   campaignRun = null;
   campaign = null;
@@ -9985,8 +10326,8 @@ function renderCaptureCanvas() {
       ctx.fillStyle = "#94a3b8";
       ctx.font = "16px sans-serif";
       const item = playlist[currentIndex];
-      ctx.fillText(item ? "Playing: ".concat(item.filename) : "No content", W / 2, H / 2);
-      ctx.fillText("".concat(config.deviceName || "Web Player", " | ").concat((/* @__PURE__ */ new Date()).toLocaleTimeString()), W / 2, H / 2 + 40);
+      ctx.fillText(item ? "Playing: ".concat(previewItemName(item)) : "No content", W / 2, H / 2);
+      ctx.fillText("".concat(config.deviceName || "Web Player", " | ").concat((/* @__PURE__ */ new Date()).toLocaleTimeString(previewLocale())), W / 2, H / 2 + 40);
       if (videoUncapturable) {
         ctx.fillStyle = "#fbbf24";
         ctx.fillText("Video is playing on the hardware plane and cannot be captured", W / 2, H / 2 + 72);
@@ -10536,6 +10877,162 @@ function unpairThisPlayer() {
     restartPlayer("operator unpaired at the panel");
   }, 1200);
 }
+function previewItemName(item) {
+  if (!item) return "";
+  if (item.filename) return item.filename;
+  if (item.widget_name) return item.widget_name;
+  if (item.widget_type === "cap_alert") return "Emergency alert";
+  return item.widget_type || item.mime_type || "content";
+}
+function previewLocale() {
+  const c = [];
+  try {
+    if (navigator.language) c.push(navigator.language);
+    if (navigator.languages && navigator.languages[0]) c.push(navigator.languages[0]);
+  } catch (e) {
+  }
+  for (let i = 0; i < c.length; i++) {
+    try {
+      if (typeof Intl !== "undefined" && Intl.DateTimeFormat && Intl.DateTimeFormat.supportedLocalesOf && !Intl.DateTimeFormat.supportedLocalesOf([c[i]]).length) continue;
+      (/* @__PURE__ */ new Date(0)).toLocaleDateString(c[i]);
+      return c[i];
+    } catch (e) {
+    }
+  }
+  return "en";
+}
+const stKeyTargets = /* @__PURE__ */ new WeakMap();
+let stKeyWin = null;
+let stKeyZone = null;
+function stZoneOf(f) {
+  return f && f.closest && f.closest(".zone") || null;
+}
+function stIsSlideFrame(f) {
+  const src = f.getAttribute("src") || "";
+  return (/\/api\/widgets\/[^\/?#]+\/render/.test(src) || f.hasAttribute("srcdoc")) && !!f.contentWindow;
+}
+function stShown(el) {
+  for (let n = el; n && n.nodeType === 1; n = n.parentNode) {
+    const cs = getComputedStyle(n);
+    if (cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0") return false;
+  }
+  return true;
+}
+function stInMain(el) {
+  for (let n = el; n && n.nodeType === 1; n = n.parentNode) if (n.getAttribute("data-st-main") === "1") return true;
+  return false;
+}
+function stSlideFrames() {
+  const out = [];
+  document.querySelectorAll("iframe").forEach((f) => {
+    if (!stIsSlideFrame(f)) return;
+    const r = f.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0 || !stShown(f)) return;
+    out.push({ f, w: f.contentWindow, r, main: stInMain(f) });
+  });
+  return out;
+}
+function stKeyPool(frames) {
+  const withTaps = frames.filter((c) => (stKeyTargets.get(c.w) || 0) > 0);
+  return withTaps.length ? withTaps : frames;
+}
+function stKeyFocusFrame(frames) {
+  if (!frames.length) return null;
+  const kept = frames.find((c) => c.w === stKeyWin);
+  if (kept) return kept;
+  const sameZone = stKeyZone && stKeyZone.isConnected ? frames.find((c) => stZoneOf(c.f) === stKeyZone) : null;
+  if (sameZone) {
+    stKeyWin = sameZone.w;
+    return sameZone;
+  }
+  const pool = stKeyPool(frames);
+  const area = (c) => c.r.width * c.r.height;
+  const pick = pool.find((c) => c.main) || pool.reduce((a, b) => area(b) > area(a) ? b : a, pool[0]);
+  stKeyWin = pick.w;
+  stKeyZone = stZoneOf(pick.f);
+  return pick;
+}
+function stNearestFrame(from, dir, frames) {
+  const cx = from.r.left + from.r.width / 2, cy = from.r.top + from.r.height / 2;
+  let best = null, bestD = Infinity;
+  for (const c of frames) {
+    if (c === from) continue;
+    const dx = c.r.left + c.r.width / 2 - cx, dy = c.r.top + c.r.height / 2 - cy;
+    let main, side;
+    if (dir === 37) {
+      main = -dx;
+      side = dy;
+    } else if (dir === 39) {
+      main = dx;
+      side = dy;
+    } else if (dir === 38) {
+      main = -dy;
+      side = dx;
+    } else {
+      main = dy;
+      side = dx;
+    }
+    if (main <= 1) continue;
+    const d = main + 2 * Math.abs(side);
+    if (d < bestD) {
+      bestD = d;
+      best = c;
+    }
+  }
+  return best;
+}
+function stKeyEdge(fromWin, keyCode) {
+  const frames = stSlideFrames();
+  const from = frames.find((c) => c.w === fromWin);
+  if (!from) return;
+  const to = stNearestFrame(from, keyCode, stKeyPool(frames.filter((c) => c !== from)));
+  if (!to) return;
+  try {
+    from.w.postMessage({ type: "st:key-blur" }, "*");
+  } catch (e) {
+  }
+  stKeyWin = to.w;
+  stKeyZone = stZoneOf(to.f);
+  if (document.activeElement && document.activeElement.tagName === "IFRAME") {
+    try {
+      to.f.focus();
+    } catch (e) {
+    }
+  }
+  try {
+    to.w.postMessage({ type: "st:key", keyCode }, "*");
+  } catch (e) {
+  }
+}
+window.addEventListener("message", (ev) => {
+  const d = ev.data;
+  if (!d || typeof d !== "object" || !ev.source || d.type !== "st:tap-ready" && d.type !== "st:key-edge") return;
+  try {
+    let ours = false;
+    document.querySelectorAll("iframe").forEach((f) => {
+      if (f.contentWindow === ev.source && stIsSlideFrame(f)) ours = true;
+    });
+    if (!ours) return;
+    if (d.type === "st:tap-ready") stKeyTargets.set(ev.source, Math.max(0, Number(d.targets) || 0));
+    else if (typeof d.keyCode === "number") stKeyEdge(ev.source, d.keyCode);
+  } catch (err) {
+  }
+});
+function stForwardKeyToSlides(keyCode) {
+  if (pinPromptOpen) return false;
+  if (!(keyCode === 13 || keyCode >= 37 && keyCode <= 40)) return false;
+  try {
+    const c = stKeyFocusFrame(stSlideFrames());
+    if (!c) return false;
+    c.w.postMessage({ type: "st:key", keyCode }, "*");
+    return true;
+  } catch (err) {
+    return false;
+  }
+}
+document.addEventListener("keydown", (e) => {
+  if (stForwardKeyToSlides(e.keyCode)) e.preventDefault();
+});
 document.addEventListener("keydown", (e) => {
   if ((e.keyCode === 461 || e.key === "GoBack") && HOST && HOST.platform === "webos") {
     e.preventDefault();

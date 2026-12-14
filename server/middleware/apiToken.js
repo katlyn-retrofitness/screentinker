@@ -85,6 +85,9 @@ function apiTokenAuth(req, res, next) {
   req.jwtWorkspaceId = row.workspace_id;   // resolveTenancy scopes to the bound workspace
   req.viaToken = true;
   req.tokenScope = row.scope;
+  // The owner's real platform role, kept apart from req.user.role (forced to 'user' above) for the
+  // one gate that needs it: requireBillingRead.
+  req.tokenOwnerRole = user.role;
   // #73: auto_publish read from the TOKEN ROW (admin-set), so the agency endpoint can
   // never take it from the request body. `|| 0` keeps it fail-safe for any row predating it.
   // #158: upload_folder_id (admin-set) confines agency uploads to a folder subtree; read from
@@ -173,7 +176,30 @@ function agencyGate(req, res, next) {
   if (!req.actingAs && req.workspaceRole === 'workspace_viewer') {
     return res.status(403).json({ error: "agency token's owner is now read-only in this workspace" });
   }
+  // Member groups (#1153): a token follows the person who minted it, at request time, the same way
+  // lib/page-access.js writeGate judges their other tokens. An upload writes the Content area, an
+  // item the Playlists area; when the owner's groups make that area view only (or hide it), refuse.
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+    const area = agencyWriteArea(req.path);
+    if (area) {
+      const pa = require('../lib/page-access');
+      let access = null;
+      try { access = pa.accessForReq(db, req); } catch { access = null; }
+      if (pa.writeBlocked(access, area)) return res.status(403).json(pa.readOnlyBody(area));
+    }
+  }
   next();
+}
+
+// The member-group area an agency write belongs to (routes/agency.js): uploads are Content, items
+// added to a designated playlist are Playlists. Anything else is a read.
+function agencyWriteArea(subPath) {
+  const first = String(subPath || '').split('/').filter(Boolean)[0] || '';
+  let seg;
+  try { seg = decodeURIComponent(first).toLowerCase(); } catch { return 'content'; }
+  if (seg === 'content') return 'content';
+  if (seg === 'playlists') return 'playlists';
+  return null;
 }
 
 // #146 BILLING: dual-path gate for GET /api/billing/usage. Authorize if EITHER path holds,
@@ -185,13 +211,35 @@ function agencyGate(req, res, next) {
 // rejects a billing token on every PUBLIC_ROUTER and JWT-only routers reject any st_ token
 // (jwt.verify → 401): the scope grants billing-read and NOTHING else.
 function requireBillingRead(req, res, next) {
-  const viaBillingToken = req.viaToken && req.tokenScope === 'billing:read';
+  // Minting needs a platform admin, and so does every use: an owner since demoted keeps no
+  // instance-wide billing access through a token made before.
+  const viaBillingToken = req.viaToken && req.tokenScope === 'billing:read' && isPlatformRole(req.tokenOwnerRole);
   const viaAdminSession = !req.viaToken && req.user && isPlatformRole(req.user.role);
   if (viaBillingToken || viaAdminSession) return next();
   return res.status(403).json({ error: 'billing read requires a billing:read token or a platform-admin session' });
 }
 
+/*
+ * QA pass 7 (friction): a token checked at the start of a request can be revoked while the request is
+ * still in flight. An agency upload of a few megabytes, revoked a third of the way through, still
+ * landed in the library (201); only the next request was refused. Upload paths call this once the
+ * bytes have arrived (a single-shot upload, each chunk) and before a resumable upload is finalized,
+ * and refuse with TOKEN_REVOKED_BODY. False for anything but an API token.
+ * QA pass 8 (verify8-2): a token whose creator was removed from its workspace (or from the
+ * organization that gave them access) since the request started is "stopped", not revoked, and is
+ * refused here too, by the same rule the organization's token list uses (tenancy.tokenCreatorReaches).
+ */
+function tokenRevokedSince(req) {
+  if (!req || !req.viaToken || !req.apiToken || !req.apiToken.id) return false;
+  const row = db.prepare('SELECT user_id, workspace_id, revoked_at FROM api_tokens WHERE id = ?').get(req.apiToken.id);
+  if (!row || row.revoked_at || ownerDisabled(row.user_id)) return true;
+  const workspace = db.prepare('SELECT * FROM workspaces WHERE id = ?').get(row.workspace_id);
+  return !require('../lib/tenancy').tokenCreatorReaches(row.user_id, workspace);
+}
+const TOKEN_REVOKED_BODY = Object.freeze({ error: 'This API token was revoked while the upload was in progress. Nothing was saved.', code: 'TOKEN_REVOKED' });
+
 module.exports = {
+  tokenRevokedSince, TOKEN_REVOKED_BODY,
   tokenReadsWorkspace,
   bearerAuth, apiTokenAuth, tokenScopeGate, requireScope, agencyGate, requireBillingRead,
   hashToken, generateToken, displayPrefix, TOKEN_PREFIX, scopeAllows,

@@ -8,7 +8,9 @@ const config = require('../config');
 const { chunkedDelete, yieldTick, currentBand } = require('../lib/chunked-prune'); // #146 non-blocking sweeps
 
 const dbDir = path.dirname(config.dbPath);
-if (!fs.existsSync(dbDir)) fs.mkdirSync(dbDir, { recursive: true });
+// One clear line and exit 73 when a state folder cannot be written (lib/data-dir-check.js), not an
+// EACCES stack trace from this mkdir.
+require('../lib/data-dir-check').ensureWritable([dbDir, config.uploadsDir, config.certsDir]);
 
 const dbExistedBefore = fs.existsSync(config.dbPath) && fs.statSync(config.dbPath).size > 0;
 const db = new Database(config.dbPath);
@@ -67,25 +69,32 @@ function ensureMultitenancyMigration() {
   } catch { /* schema_migrations may not exist yet; treat as not applied */ }
   if (applied) return;
 
-  console.warn('[boot] Multi-tenancy schema not present - applying migration...');
-  const ts = new Date().toISOString().replace(/[:.]/g, '-');
-  const snapshotPath = path.join(dbDir, `remote_display.pre-migration-${ts}.db`);
-  try {
-    db.pragma('wal_checkpoint(TRUNCATE)');
-    copyFileBytes(config.dbPath, snapshotPath);
-    console.warn(`[boot] Pre-migration snapshot: ${snapshotPath}`);
-  } catch (e) {
-    console.error(`[boot] Snapshot failed: ${e.message}`);
-    process.exit(1);
+  // A database this boot created has nothing to back up or to warn about: no snapshot of an empty
+  // file (it used to be kept in db/ for ever), and an ordinary log line.
+  let snapshotPath = null;
+  if (!dbExistedBefore) {
+    console.log('[boot] New database: creating the multi-tenancy schema');
+  } else {
+    console.warn('[boot] Multi-tenancy schema not present - applying migration...');
+    const ts = new Date().toISOString().replace(/[:.]/g, '-');
+    snapshotPath = path.join(dbDir, `remote_display.pre-migration-${ts}.db`);
+    try {
+      db.pragma('wal_checkpoint(TRUNCATE)');
+      copyFileBytes(config.dbPath, snapshotPath);
+      console.warn(`[boot] Pre-migration snapshot: ${snapshotPath}`);
+    } catch (e) {
+      console.error(`[boot] Snapshot failed: ${e.message}`);
+      process.exit(1);
+    }
   }
 
   try {
     const { runMigration } = require('../../scripts/migrate-multitenancy');
     runMigration({ db });
-    console.warn('[boot] Migration complete, continuing startup');
+    if (snapshotPath) console.warn('[boot] Migration complete, continuing startup');
   } catch (e) {
     console.error(`[boot] Migration FAILED: ${e.message}`);
-    console.error(`[boot] Restore with: cp ${snapshotPath} ${config.dbPath}`);
+    if (snapshotPath) console.error(`[boot] Restore with: cp ${snapshotPath} ${config.dbPath}`);
     process.exit(1);
   }
 }
@@ -1023,7 +1032,12 @@ const migrations = [
      -- nobody was ever asked for. Set from the manifest rl field, by the owner, per push.
      relayable         INTEGER NOT NULL DEFAULT 0,
      last_seen_at      INTEGER NOT NULL,
-     PRIMARY KEY (origin_node_id, origin_content_id)
+     -- ⚠️ The workspace the local row is in (QA gaps-1). One hub item may be pushed to several
+     -- workspaces on this node, and each needs its own row: a row in workspace A cannot be put in a
+     -- playlist of workspace B. '' only for a row migrated from before the column whose content row
+     -- was already gone. A rebuild below converts databases created with the two-column key.
+     workspace_id      TEXT    NOT NULL DEFAULT '',
+     PRIMARY KEY (origin_node_id, origin_content_id, workspace_id)
    )`,
   /* ⚠️ AFTER the CREATE above, not with the mesh_edges alters. Placed there first, it ran before
    * the table existed, failed as a benign "no such table", and the column silently never arrived —
@@ -1785,6 +1799,18 @@ const migrations = [
    * This column is written only by publish, so it is the server's own record of what it created,
    * and diffing against it is both correct and unforgeable. */
   'ALTER TABLE slide_decks ADD COLUMN published_widget_ids TEXT NOT NULL DEFAULT \'[]\'',
+  /* #1093: the shape variants the last publish made, { aspect: { base widget id: variant widget id } }.
+   * Server-written only, like published_widget_ids, and diffed against the same way on republish
+   * and delete (lib/slide-deck.js publishVariants). '{}' for every deck without extra shapes. */
+  'ALTER TABLE slide_decks ADD COLUMN published_variants TEXT NOT NULL DEFAULT \'{}\'',
+  /* #1093: the main shape (doc.aspect) as of the last publish. The playback swap (lib/slide-shapes.js)
+   * reads this, not the saved document, so an unpublished edit cannot change what screens play.
+   * NULL until the next publish, read as 16:9. */
+  'ALTER TABLE slide_decks ADD COLUMN published_aspect TEXT',
+  /* QA pass 5 fresh-5: a save counter, so the editor can say which version it edited and a save over
+   * somebody else's newer one is refused (409) instead of silently throwing their change away.
+   * updated_at alone is a second, and two tabs saving inside one second looked like the same version. */
+  'ALTER TABLE slide_decks ADD COLUMN revision INTEGER NOT NULL DEFAULT 0',
   // Content approval + version history (lib/release-policy.js, lib/revisions.js). Off by default
   // for every workspace, existing and new; a draft column is NULL until a draft exists.
   'ALTER TABLE widgets ADD COLUMN draft_config TEXT',
@@ -2239,6 +2265,8 @@ const migrations = [
    * would let the same (device, content, hour) insert unboundedly many duplicate rows instead of
    * upserting — defeating the idempotency this table exists to guarantee.
    */
+  // widget_id: see migratePlayLogHourlyWidgetKey (a widget play has no content_id; without it in the
+  // key every widget and slide in an hour rolled up into one row).
   `CREATE TABLE IF NOT EXISTS play_log_hourly (
     device_id      TEXT NOT NULL,
     content_id     TEXT NOT NULL DEFAULT '',
@@ -2249,7 +2277,8 @@ const migrations = [
     duration_sec   INTEGER NOT NULL DEFAULT 0,
     first_play     INTEGER,
     last_play      INTEGER,
-    PRIMARY KEY (workspace_id, device_id, content_id, hour_utc)
+    widget_id      TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (workspace_id, device_id, content_id, widget_id, hour_utc)
   )`,
   // Reports scan a time range and then group; the range is the selective part, exactly as
   // idx_play_logs_time is for raw.
@@ -2302,6 +2331,14 @@ const migrations = [
      BEGIN
        INSERT INTO play_log_rollup_dirty (hour_utc) SELECT CAST(OLD.started_at / 3600 AS INTEGER) * 3600 WHERE NOT EXISTS (SELECT 1 FROM play_log_rollup_dirty WHERE hour_utc = CAST(OLD.started_at / 3600 AS INTEGER) * 3600);
        INSERT INTO play_log_rollup_dirty (hour_utc) SELECT CAST(NEW.started_at / 3600 AS INTEGER) * 3600 WHERE NOT EXISTS (SELECT 1 FROM play_log_rollup_dirty WHERE hour_utc = CAST(NEW.started_at / 3600 AS INTEGER) * 3600);
+     END`,
+  // widget_id is part of the rollup key too (migratePlayLogHourlyWidgetKey): a widget delete SETs it
+  // NULL on raw, which changes the hour's groups. A separate trigger, as the one above already exists.
+  `CREATE TRIGGER IF NOT EXISTS trg_play_logs_rollup_dirty_upd_widget
+     AFTER UPDATE OF widget_id ON play_logs
+     WHEN OLD.started_at < (SELECT rolled_through_hour + 3600 FROM play_log_rollup_state WHERE id = 1)
+     BEGIN
+       INSERT INTO play_log_rollup_dirty (hour_utc) SELECT CAST(OLD.started_at / 3600 AS INTEGER) * 3600 WHERE NOT EXISTS (SELECT 1 FROM play_log_rollup_dirty WHERE hour_utc = CAST(OLD.started_at / 3600 AS INTEGER) * 3600);
      END`,
   `CREATE TRIGGER IF NOT EXISTS trg_play_logs_rollup_dirty_del AFTER DELETE ON play_logs
      WHEN OLD.started_at >= (SELECT raw_floor_hour FROM play_log_rollup_state WHERE id = 1)
@@ -3571,12 +3608,13 @@ const migrations = [
    *   exported, rebuilt on demand. The file lives in contentDir and is removed with its row.
    * video_variant_usage: encoded source minutes per organization per month, for the hosted cap.
    * Kind 'webm' (a slide clip as VP9 for the native Windows player's slide engine, which has no
-   * H.264) came later: an older table's CHECK is widened by migrateVideoVariantKinds below.
+   * H.264) came later, then kind 'h264' (#1174: an AV1/VP9/HEVC video as H.264 for a screen whose
+   * decoder lacks that codec): an older table's CHECK is widened by migrateVideoVariantKinds below.
    */
   'ALTER TABLE content ADD COLUMN video_prerotated INTEGER NOT NULL DEFAULT 0',
   `CREATE TABLE IF NOT EXISTS content_video_variants (
      content_id TEXT NOT NULL,
-     kind TEXT NOT NULL CHECK (kind IN ('rot_cw','rot_ccw','fit','webm')),
+     kind TEXT NOT NULL CHECK (kind IN ('rot_cw','rot_ccw','fit','webm','h264')),
      workspace_id TEXT,
      source_file TEXT NOT NULL,
      status TEXT NOT NULL CHECK (status IN ('queued','running','ready','failed','denied')),
@@ -3942,21 +3980,13 @@ try {
   }
 } catch { /* schema_migrations or column not ready yet; next boot retries */ }
 
-// #970 removals by address (lib/org-removed.js): every removal whose account still exists gets its
-// org_removed_emails row. Fills the table on an upgrade, and re-derives the keyed hashes after a
-// JWT_SECRET change. Every boot on purpose (not schema_migrations): idempotent, and the table is a
-// handful of rows.
-try {
-  const n = require('../lib/org-removed').refreshEmailKeys(db);
-  if (n > 0) console.log(`[migrate] org_removed_emails: recorded ${n} removal(s) by address`);
-} catch (e) { console.warn(`[migrate] org_removed_emails backfill deferred: ${e && e.message}`); }
 
 // One-time: seed the one-trial-per-screen ledger from the screens already on trialing or
 // lapsed-unpaid accounts (lib/trial-screens.js). Hosted only: a self-hosted server has no trials
 // to protect. Runs exactly once -> schema_migrations, not the array.
 try {
   const ID = 'trial_screen_ledger_backfill_v1';
-  if (process.env.SELF_HOSTED !== 'true' && !db.prepare('SELECT 1 FROM schema_migrations WHERE id = ?').get(ID)) {
+  if (!config.selfHosted && !db.prepare('SELECT 1 FROM schema_migrations WHERE id = ?').get(ID)) {
     if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trial_screen_ledger'").get()) {
       throw new Error('trial_screen_ledger not created yet');   // retried next boot, never marked done
     }
@@ -4010,6 +4040,76 @@ try {
     if (overrides || reports) console.log(`[migrate] device time zones: ${overrides} override(s) and ${reports} reported zone(s) cleaned up`);
   }
 } catch (e) { console.warn(`[migrate] device time zone cleanup deferred: ${e && e.message}`); }
+
+// One-time: widget configs stored encoded twice. POST/PUT /api/widgets stored JSON.stringify of
+// whatever arrived, and GET returns config as a JSON string, so a GET-modify-PUT round trip saved
+// a JSON string of the config and the screen lost the widget's content. Only a value that is a
+// JSON string OF AN OBJECT is decoded (lib/widget-config-input.js); every other row is left as it
+// is. The routes now refuse or decode such input, so once is enough -> schema_migrations.
+try {
+  const ID = 'widget_config_double_encoding_v1';
+  if (!db.prepare('SELECT 1 FROM schema_migrations WHERE id = ?').get(ID)) {
+    const n = require('../lib/widget-config-input').repairOverEncodedConfigs(db);
+    db.prepare('INSERT OR IGNORE INTO schema_migrations (id) VALUES (?)').run(ID);
+    if (n > 0) console.log(`[migrate] decoded ${n} widget config(s) stored as a JSON string`);
+  }
+} catch (e) { console.warn(`[migrate] widget config repair deferred: ${e && e.message}`); }
+
+// One-time, the same repair for widget REVISIONS (verify5-2): a revision captured while the config
+// was double-encoded keeps it as a JSON string, and restoring then publishing it blanked the widget
+// again. Same decode rule; the state hash and any submission bound to it move together.
+try {
+  const ID = 'widget_config_double_encoding_revisions_v1';
+  if (!db.prepare('SELECT 1 FROM schema_migrations WHERE id = ?').get(ID)) {
+    const n = require('../lib/widget-config-input').repairOverEncodedRevisionConfigs(db, require('../lib/revisions').hashState);
+    db.prepare('INSERT OR IGNORE INTO schema_migrations (id) VALUES (?)').run(ID);
+    if (n > 0) console.log(`[migrate] decoded the widget config in ${n} revision(s)`);
+  }
+} catch (e) { console.warn(`[migrate] widget revision config repair deferred: ${e && e.message}`); }
+
+/*
+ * mesh_content_provenance: key on the workspace too (QA gaps-1). The table was keyed on (origin node,
+ * origin content id) alone, so a hub pushing one file to two workspaces here was told the second
+ * time that it was "already held" (in the first workspace), and the second workspace never got a row
+ * it could play. SQLite cannot change a primary key in place, hence a rebuild, once, when the column
+ * is missing. Every existing row keeps its values; its workspace is its local content row's. Safe to
+ * re-run: it does nothing once the column exists, and it is one transaction.
+ */
+try {
+  const cols = db.prepare('PRAGMA table_info(mesh_content_provenance)').all();
+  if (cols.length && !cols.some((c) => c.name === 'workspace_id')) {
+    const n = db.prepare('SELECT COUNT(*) AS n FROM mesh_content_provenance').get().n;
+    db.transaction(() => {
+      db.exec(`
+        CREATE TABLE mesh_content_provenance_new (
+          origin_node_id    TEXT    NOT NULL,
+          origin_content_id TEXT    NOT NULL,
+          local_content_id  TEXT    NOT NULL,
+          edge_id           TEXT,
+          bytes             INTEGER NOT NULL DEFAULT 0,
+          first_seen_at     INTEGER NOT NULL,
+          relayable         INTEGER NOT NULL DEFAULT 0,
+          last_seen_at      INTEGER NOT NULL,
+          workspace_id      TEXT    NOT NULL DEFAULT '',
+          PRIMARY KEY (origin_node_id, origin_content_id, workspace_id)
+        );
+        INSERT INTO mesh_content_provenance_new
+          (origin_node_id, origin_content_id, local_content_id, edge_id, bytes, first_seen_at, relayable, last_seen_at, workspace_id)
+          SELECT p.origin_node_id, p.origin_content_id, p.local_content_id, p.edge_id, p.bytes, p.first_seen_at,
+                 COALESCE(p.relayable, 0), p.last_seen_at,
+                 COALESCE((SELECT c.workspace_id FROM content c WHERE c.id = p.local_content_id), '')
+            FROM mesh_content_provenance p;
+        DROP TABLE mesh_content_provenance;
+        ALTER TABLE mesh_content_provenance_new RENAME TO mesh_content_provenance;
+        CREATE INDEX IF NOT EXISTS idx_mesh_prov_local ON mesh_content_provenance(local_content_id);
+        CREATE INDEX IF NOT EXISTS idx_mesh_prov_edge ON mesh_content_provenance(edge_id);
+      `);
+    })();
+    console.log(`[migrate] mesh_content_provenance keyed by workspace (${n} row(s) kept)`);
+  }
+} catch (e) {
+  console.error('[migrate] mesh_content_provenance rebuild error:', e.message);
+}
 
 // Fix assignments table: make content_id nullable (SQLite requires table rebuild)
 try {
@@ -4249,6 +4349,16 @@ migrateGroupSchedules();
 // updates workspace_id.
 ensureMultitenancyMigration();
 
+// #970 removals by address (lib/org-removed.js): every removal whose account still exists gets its
+// org_removed_emails row. Fills the table on an upgrade, and re-derives the keyed hashes after a
+// JWT_SECRET change. Every boot on purpose (not schema_migrations): idempotent, and the table is a
+// handful of rows. AFTER the multi-tenancy step, which is what creates organizations: before it, a
+// fresh install logged "backfill deferred: no such table: main.organizations" on its first boot.
+try {
+  const n = require('../lib/org-removed').refreshEmailKeys(db);
+  if (n > 0) console.log(`[migrate] org_removed_emails: recorded ${n} removal(s) by address`);
+} catch (e) { console.warn(`[migrate] org_removed_emails backfill deferred: ${e && e.message}`); }
+
 /*
  * Wall schedules: schedules.wall_id, and the CHECK widened from "a device XOR a group" to "exactly
  * one of a device, a group, a wall". SQLite cannot alter a CHECK, so the table is rebuilt — from
@@ -4286,6 +4396,51 @@ function migrateWallSchedules(conn = db) {
   console.log(`[migrate] wall schedules: schedules table rebuilt with wall_id (${cols.length} columns kept)`);
 }
 migrateWallSchedules();
+
+/*
+ * schedules.timezone_explicit: 1 when an API caller SENT the schedule's zone, so the scheduler reads
+ * start/end as wall clock in that zone (lib/device-timezone pinnedScheduleTz). 0, the default and
+ * every existing row, keeps the screen's own clock: schedules.timezone there is only the label
+ * creation filled in from the target. Added here, after the phase 4 and wall rebuilds, so neither
+ * drops it; the wall rebuild copies the table's own columns and keeps it.
+ */
+try { db.prepare('ALTER TABLE schedules ADD COLUMN timezone_explicit INTEGER NOT NULL DEFAULT 0').run(); } catch (e) {
+  if (!/duplicate column name/i.test(e.message)) console.error('[migrate] schedules.timezone_explicit failed:', e.message);
+}
+
+/*
+ * One-time (QA time-2): schedules saved before start_time / end_time were validated, with a space
+ * (or a lowercase t) where the engine compares a T. The engine never matched a one-off in that
+ * form while the calendar drew it at the typed time; the T is put in so both agree
+ * (lib/schedule-stamp normalizeStoredScheduleStamps). Any other bad value is left as it was.
+ * Must run exactly once -> schema_migrations, not the array.
+ */
+try {
+  const ID = 'normalize_schedule_space_stamps_v1';
+  if (!db.prepare('SELECT 1 FROM schema_migrations WHERE id = ?').get(ID)) {
+    const n = require('../lib/schedule-stamp').normalizeStoredScheduleStamps(db);
+    db.prepare('INSERT OR IGNORE INTO schema_migrations (id) VALUES (?)').run(ID);
+    if (n > 0) console.log(`[migrate] schedules: wrote the T into ${n} start/end time(s) saved with a space`);
+  }
+} catch (e) { console.warn(`[migrate] schedule time normalisation deferred: ${e && e.message}`); }
+
+/*
+ * QA verify-2: a screen a workspace import created used to hold a pairing code that no player could
+ * be told, and a player that generated the same code was refused at register on the UNIQUE index,
+ * for ever. Those screens are now paired by taking their place (lib/import-adopt.js), so the code is
+ * released. Only rows no player ever registered on (no token, never seen) in a workspace; a
+ * player's own unclaimed row (no workspace) keeps its code. Runs once.
+ */
+try {
+  const ID = 'release_import_placeholder_codes_v1';
+  if (!db.prepare('SELECT 1 FROM schema_migrations WHERE id = ?').get(ID)) {
+    const n = db.prepare(`UPDATE devices SET pairing_code = NULL
+      WHERE status = 'provisioning' AND workspace_id IS NOT NULL AND device_token IS NULL
+        AND last_heartbeat IS NULL AND pairing_code IS NOT NULL`).run().changes;
+    db.prepare('INSERT OR IGNORE INTO schema_migrations (id) VALUES (?)').run(ID);
+    if (n > 0) console.log(`[migrate] devices: released the pairing code of ${n} imported screen(s) waiting for a player`);
+  }
+} catch (e) { console.warn(`[migrate] import placeholder codes deferred: ${e && e.message}`); }
 
 /*
  * Audience buckets: `segment` and `observed_ms` (docs/audience-counting.md, lib/audience.js).
@@ -4334,22 +4489,24 @@ function migrateAudienceSegments(conn = db) {
 
 /*
  * content_video_variants.kind gained 'webm' (lib/video-variants.js: a slide clip as VP9 for a slide
- * engine without H.264). SQLite cannot alter a CHECK, so an older table is rebuilt with the wider
- * one, rows, indexes and triggers kept, in one transaction. A table that already allows 'webm' (or a
- * fresh install, created with it) is left alone. A parameter so a test can run it on an old table.
+ * engine without H.264), then 'h264' (#1174: an AV1/VP9/HEVC video as H.264 for a screen without that
+ * decoder). SQLite cannot alter a CHECK, so an older table is rebuilt with the wider one, rows,
+ * indexes and triggers kept, in one transaction. A table that already allows 'h264' (or a fresh
+ * install, created with it) is left alone. A parameter so a test can run it on an old table.
  */
 function migrateVideoVariantKinds(conn = db) {
   const db = conn;
   const row = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'content_video_variants'").get();
-  if (!row || /'webm'/.test(row.sql)) return;
-  const OLD_CHECK = /CHECK\s*\(\s*kind\s+IN\s*\(\s*'rot_cw'\s*,\s*'rot_ccw'\s*,\s*'fit'\s*\)\s*\)/;
+  if (!row || /'h264'/.test(row.sql)) return;
+  // Either older CHECK: the 3.0 one (three kinds) or the one with 'webm' (four).
+  const OLD_CHECK = /CHECK\s*\(\s*kind\s+IN\s*\(\s*'rot_cw'\s*,\s*'rot_ccw'\s*,\s*'fit'\s*(?:,\s*'webm'\s*)?\)\s*\)/;
   if (!OLD_CHECK.test(row.sql) || !/^CREATE TABLE\s+"?content_video_variants"?\s*\(/.test(row.sql)) {
     console.error('[migrate] video variant kinds: content_video_variants is not the shape expected, left as is');
     return;
   }
   const createSql = row.sql
     .replace(/^CREATE TABLE\s+"?content_video_variants"?/, 'CREATE TABLE content_video_variants_kinds_new')
-    .replace(OLD_CHECK, "CHECK (kind IN ('rot_cw','rot_ccw','fit','webm'))");
+    .replace(OLD_CHECK, "CHECK (kind IN ('rot_cw','rot_ccw','fit','webm','h264'))");
   // Its indexes, and every trigger that names it: the delete trigger hangs on `content`, not on this
   // table, and SQLite refuses the rename while a trigger points at a table that is gone.
   const indexes = db.prepare("SELECT sql FROM sqlite_master WHERE tbl_name = 'content_video_variants' AND type = 'index' AND sql IS NOT NULL").all().map((r) => r.sql);
@@ -4368,7 +4525,7 @@ function migrateVideoVariantKinds(conn = db) {
     // security-ok(sql-dynamic): index and trigger DDL read back unchanged from this database's own sqlite_master
     for (const sql of keep) db.exec(sql);
   })();
-  console.log("[migrate] video variant kinds: content_video_variants rebuilt, kind 'webm' allowed");
+  console.log("[migrate] video variant kinds: content_video_variants rebuilt, kinds 'webm' and 'h264' allowed");
 }
 
 /*
@@ -4572,15 +4729,19 @@ function backfillPlaylistItemsZoneId() {
   const already = db.prepare('SELECT 1 FROM schema_migrations WHERE id = ?').get(PHASE2_ZONE_ID_BACKFILL_ID);
   if (already) return;
 
-  const ts = new Date().toISOString().replace(/[:.]/g, '-');
-  const snapshotPath = path.join(dbDir, `remote_display.pre-zone-id-backfill-${ts}.db`);
-  try {
-    db.pragma('wal_checkpoint(TRUNCATE)');
-    copyFileBytes(config.dbPath, snapshotPath);
-    console.warn(`[zone-id backfill] Pre-migration snapshot: ${snapshotPath}`);
-  } catch (e) {
-    console.error(`[zone-id backfill] Snapshot failed: ${e.message}`);
-    process.exit(1);
+  // No snapshot of a database this boot created (nothing in it to restore).
+  let snapshotPath = null;
+  if (dbExistedBefore) {
+    const ts = new Date().toISOString().replace(/[:.]/g, '-');
+    snapshotPath = path.join(dbDir, `remote_display.pre-zone-id-backfill-${ts}.db`);
+    try {
+      db.pragma('wal_checkpoint(TRUNCATE)');
+      copyFileBytes(config.dbPath, snapshotPath);
+      console.warn(`[zone-id backfill] Pre-migration snapshot: ${snapshotPath}`);
+    } catch (e) {
+      console.error(`[zone-id backfill] Snapshot failed: ${e.message}`);
+      process.exit(1);
+    }
   }
 
   try {
@@ -4649,7 +4810,7 @@ function backfillPlaylistItemsZoneId() {
     console.log(`[zone-id backfill] ${backfilled} playlist_items recovered zone_id, ${republished} published_snapshots regenerated`);
   } catch (e) {
     console.error(`[zone-id backfill] Migration FAILED: ${e.message}`);
-    console.error(`[zone-id backfill] Restore with: cp ${snapshotPath} ${config.dbPath}`);
+    if (snapshotPath) console.error(`[zone-id backfill] Restore with: cp ${snapshotPath} ${config.dbPath}`);
     process.exit(1);
   }
 }
@@ -4667,21 +4828,24 @@ const { applyTenantDeleteCascade } = require('../lib/tenant-cascade-migration');
     if (db.prepare("SELECT 1 FROM schema_migrations WHERE id = 'phase2_3_tenant_delete_cascade'").get()) return;
   } catch { /* schema_migrations may not exist yet */ }
 
+  // No snapshot of a database this boot created (nothing in it to restore), and no warning.
   const ts = new Date().toISOString().replace(/[:.]/g, '-');
-  const snapshotPath = path.join(dbDir, `remote_display.pre-tenant-cascade-${ts}.db`);
+  const snapshotPath = dbExistedBefore ? path.join(dbDir, `remote_display.pre-tenant-cascade-${ts}.db`) : null;
   let snapped = false;
-  try {
-    db.pragma('wal_checkpoint(TRUNCATE)');
-    copyFileBytes(config.dbPath, snapshotPath);
-    snapped = true;
-  } catch (e) {
-    console.error(`[tenant-cascade] Snapshot failed: ${e.message}`);
-    process.exit(1);
+  if (snapshotPath) {
+    try {
+      db.pragma('wal_checkpoint(TRUNCATE)');
+      copyFileBytes(config.dbPath, snapshotPath);
+      snapped = true;
+    } catch (e) {
+      console.error(`[tenant-cascade] Snapshot failed: ${e.message}`);
+      process.exit(1);
+    }
   }
 
   try {
     const result = applyTenantDeleteCascade(db);
-    if (result.status === 'applied') {
+    if (result.status === 'applied' && snapped) {
       console.warn(`[tenant-cascade] workspace/org deletion now cascades (${result.tables.length} tables rebuilt). Snapshot: ${snapshotPath}`);
     } else if (snapped) {
       // Nothing to do (already applied / no tenancy tables) - drop the snapshot.
@@ -4689,7 +4853,7 @@ const { applyTenantDeleteCascade } = require('../lib/tenant-cascade-migration');
     }
   } catch (e) {
     console.error(`[tenant-cascade] Migration FAILED: ${e.message}`);
-    console.error(`[tenant-cascade] Restore with: cp ${snapshotPath} ${config.dbPath}`);
+    if (snapshotPath) console.error(`[tenant-cascade] Restore with: cp ${snapshotPath} ${config.dbPath}`);
     process.exit(1);
   }
 })();
@@ -5310,6 +5474,50 @@ migrationStep('audience counting', () => {
 });
 
 migrationStep('video variant kinds', () => migrateVideoVariantKinds(db));
+
+/*
+ * play_log_hourly gains widget_id in its key. A widget play (every sign, every slide) has no
+ * content_id, so the rollup keyed on content alone folded every widget a screen showed in an hour
+ * into one row, and once raw was pruned per-widget proof of play was gone for good. SQLite cannot
+ * change a PRIMARY KEY, so an older table is rebuilt in one transaction, its rows kept with
+ * widget_id '' (what they were: merged) and its indexes put back. The hours whose raw is still on
+ * disk are then recomputed with the new key by services/play-rollup (its one-time repair
+ * play_rollup_widget_key_v1); older hours stay merged, as there is nothing left to split them from.
+ * A fresh install creates the new shape and is left alone. A parameter so a test can run it.
+ */
+function migratePlayLogHourlyWidgetKey(conn = db) {
+  const db = conn;
+  const row = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'play_log_hourly'").get();
+  if (!row) return;
+  const cols = db.prepare('PRAGMA table_info(play_log_hourly)').all();
+  const pk = cols.filter((c) => c.pk > 0).map((c) => c.name);
+  if (pk.includes('widget_id')) return;
+  const keep = db.prepare("SELECT sql FROM sqlite_master WHERE tbl_name = 'play_log_hourly' AND type IN ('index', 'trigger') AND sql IS NOT NULL").all().map((r) => r.sql);
+  db.transaction(() => {
+    db.exec(`CREATE TABLE play_log_hourly_widget_new (
+      device_id      TEXT NOT NULL,
+      content_id     TEXT NOT NULL DEFAULT '',
+      hour_utc       INTEGER NOT NULL,
+      workspace_id   TEXT NOT NULL DEFAULT '',
+      content_name   TEXT,
+      play_count     INTEGER NOT NULL DEFAULT 0,
+      duration_sec   INTEGER NOT NULL DEFAULT 0,
+      first_play     INTEGER,
+      last_play      INTEGER,
+      widget_id      TEXT NOT NULL DEFAULT '',
+      PRIMARY KEY (workspace_id, device_id, content_id, widget_id, hour_utc)
+    )`);
+    db.exec(`INSERT INTO play_log_hourly_widget_new
+      (device_id, content_id, hour_utc, workspace_id, content_name, play_count, duration_sec, first_play, last_play)
+      SELECT device_id, content_id, hour_utc, workspace_id, content_name, play_count, duration_sec, first_play, last_play
+        FROM play_log_hourly`);
+    db.exec('DROP TABLE play_log_hourly');
+    db.exec('ALTER TABLE play_log_hourly_widget_new RENAME TO play_log_hourly');
+    for (const sql of keep) db.exec(sql);
+  })();
+  console.log('[migrate] play_log_hourly rebuilt, keyed on (workspace, device, content, widget, hour)');
+}
+migrationStep('play_log_hourly widget key', () => migratePlayLogHourlyWidgetKey(db));
 
 migrationStep('device tags and dynamic groups', () => {
   // Device tags (JSON array, lib/content-tags normalizer) and dynamic group rules
@@ -5944,6 +6152,20 @@ migrationStep('preview mode per display', () => {
   try { db.prepare('ALTER TABLE devices ADD COLUMN terminal_enabled INTEGER NOT NULL DEFAULT 1').run(); console.log('[migrate] devices.terminal_enabled added'); } catch (_) { /* present */ }
 });
 
+migrationStep('h264 copies for screens without AV1/VP9/HEVC (#1174)', () => {
+  // lib/video-variants.js kind 'h264'. content.video_codec is the first video stream's codec as
+  // ffprobe names it (lowercase), and video_codec_file the file name it was read from: a codec only
+  // counts while the row still names that file, so any writer that changes the bytes (replace,
+  // restore, a draft release, a mesh copy) leaves it unknown, and the payload path reads it again.
+  // NULL for existing rows: filled lazily, only for a screen that needs to know.
+  try { db.prepare('ALTER TABLE content ADD COLUMN video_codec TEXT').run(); console.log('[migrate] content.video_codec added'); } catch (_) { /* present */ }
+  try { db.prepare('ALTER TABLE content ADD COLUMN video_codec_file TEXT').run(); } catch (_) { /* present */ }
+  // The per-screen setting "Play AV1/VP9/HEVC videos from an H.264 copy" (off by default), and what
+  // the player itself reports it cannot decode (a JSON array from av1/vp9/hevc; NULL = says nothing).
+  try { db.prepare('ALTER TABLE devices ADD COLUMN h264_copies INTEGER NOT NULL DEFAULT 0').run(); console.log('[migrate] devices.h264_copies added'); } catch (_) { /* present */ }
+  try { db.prepare('ALTER TABLE devices ADD COLUMN missing_video_codecs TEXT').run(); } catch (_) { /* present */ }
+});
+
 migrationStep('preload next item per display', () => {
   // lib/preload-mode.js: 'off', 'images' or 'all'. NULL is "Standard": the player keeps what it did
   // before this setting existed. Nothing is filled in for existing screens, on purpose: what
@@ -6063,6 +6285,49 @@ migrationStep('AI background jobs', () => {
   `);
 });
 
+migrationStep('member groups that hide pages', () => {
+  /*
+   * lib/page-access.js (docs/member-groups.md): a workspace's member groups and the dashboard pages each
+   * hides. hidden_pages and plugin_pages_shown are JSON lists of page ids (core nav ids, or
+   * "plugin:<id>/<page>" / "plugin:<id>/*"); everyone = 1 applies the group to every member.
+   */
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS member_groups (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      description TEXT,
+      everyone INTEGER NOT NULL DEFAULT 0,
+      hidden_pages TEXT NOT NULL DEFAULT '[]',
+      plugin_pages_default TEXT NOT NULL DEFAULT 'show',
+      plugin_pages_shown TEXT NOT NULL DEFAULT '[]',
+      created_by TEXT,
+      created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+      updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_member_groups_ws ON member_groups(workspace_id);
+    CREATE TABLE IF NOT EXISTS member_group_members (
+      group_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      added_by TEXT,
+      added_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+      PRIMARY KEY (group_id, user_id),
+      FOREIGN KEY (group_id) REFERENCES member_groups(id) ON DELETE CASCADE,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_member_group_members_user ON member_group_members(user_id);
+  `);
+});
+
+migrationStep('#1167 APK update failure', () => {
+  // lib/apk-ota-failure.js: why the player's last APK update could not install ('signature_mismatch'),
+  // for which version, and when. NULL = nothing to report, as before. Reported by the player.
+  try { db.prepare('ALTER TABLE devices ADD COLUMN ota_failure TEXT').run(); console.log('[migrate] devices.ota_failure added'); } catch (_) { /* present */ }
+  try { db.prepare('ALTER TABLE devices ADD COLUMN ota_failure_version TEXT').run(); } catch (_) { /* present */ }
+  try { db.prepare('ALTER TABLE devices ADD COLUMN ota_failure_at INTEGER').run(); } catch (_) { /* present */ }
+});
+
 migrationStep('Immich album sync', () => {
   /*
    * lib/immich.js: an Immich album synced like a folder (cloud_folders provider 'immich'). Its API key
@@ -6071,6 +6336,85 @@ migrationStep('Immich album sync', () => {
    * every other provider.
    */
   try { db.prepare('ALTER TABLE cloud_folders ADD COLUMN api_key_enc TEXT').run(); } catch (_) { /* present */ }
+});
+
+migrationStep('OS update snooze and risk acceptance', () => {
+  /*
+   * lib/os-risk.js (docs/os-update-risk-acceptance.md). The organization's fixed annual renewal date
+   * ("MM-DD", UTC; NULL = set by its first acceptance) and its longest snooze (7, 30 or 90 days;
+   * NULL = 30). Snoozes and acceptances are local to this server: not replicated by the mesh.
+   * ⚠️ Acceptance rows are a record: the code never updates or deletes one.
+   */
+  try { db.prepare('ALTER TABLE organizations ADD COLUMN os_risk_renewal_md TEXT').run(); console.log('[migrate] organizations.os_risk_renewal_md added'); } catch (_) { /* present */ }
+  try { db.prepare('ALTER TABLE organizations ADD COLUMN os_snooze_max_days INTEGER').run(); } catch (_) { /* present */ }
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS os_risk_snoozes (
+      id TEXT PRIMARY KEY,
+      organization_id TEXT NOT NULL,
+      workspace_id TEXT,
+      device_id TEXT,
+      code TEXT,
+      days INTEGER NOT NULL,
+      reason TEXT NOT NULL,
+      created_by TEXT,
+      created_by_name TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      ended_at INTEGER,
+      ended_reason TEXT,
+      ended_by TEXT,
+      acceptance_id TEXT,
+      FOREIGN KEY (organization_id) REFERENCES organizations(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_os_risk_snoozes_org ON os_risk_snoozes(organization_id, ended_at, expires_at);
+    CREATE TABLE IF NOT EXISTS os_risk_acceptances (
+      id TEXT PRIMARY KEY,
+      organization_id TEXT NOT NULL,
+      accepted_by TEXT,
+      accepted_by_name TEXT NOT NULL,
+      accepted_by_email TEXT,
+      accepted_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      renewal_md TEXT NOT NULL,
+      statement TEXT NOT NULL,
+      snapshot TEXT NOT NULL,
+      device_count INTEGER NOT NULL DEFAULT 0,
+      finding_count INTEGER NOT NULL DEFAULT 0,
+      rolled_snoozes INTEGER NOT NULL DEFAULT 0,
+      previous_id TEXT,
+      FOREIGN KEY (organization_id) REFERENCES organizations(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_os_risk_acceptances_org ON os_risk_acceptances(organization_id, accepted_at);
+  `);
+});
+
+migrationStep('#1153 view-only areas', () => {
+  // lib/page-access.js: the core pages a member group makes view only (a JSON list of nav ids).
+  try { db.prepare("ALTER TABLE member_groups ADD COLUMN readonly_pages TEXT NOT NULL DEFAULT '[]'").run(); console.log('[migrate] member_groups.readonly_pages added'); } catch (_) { /* present */ }
+});
+
+/*
+ * A pairing code is exactly six digits (lib/numeric-code isPairingCode). The register handler, the
+ * replica's forwarded provisioning and the pair routes refuse anything else.
+ *
+ * Here: a code that is already malformed is cleared. It can only have come from a client that sent
+ * one (no player generates such a code), and the dashboard renders this column on the provisioning
+ * card, so on an instance that was sent markup this is what removes it. The row simply has no code;
+ * a real player re-registers and gets a fresh one.
+ *
+ * And a backstop at the table: no future path can store a code with a character outside letters,
+ * digits, '_' and '-', so whatever else goes wrong, a code can never carry markup to the dashboard.
+ * (Not the full six-digit rule: test fixtures use short hex ids as codes.)
+ */
+migrationStep('pairing codes are six digits', () => {
+  const cleared = db.prepare("UPDATE devices SET pairing_code = NULL WHERE pairing_code IS NOT NULL AND pairing_code NOT GLOB '[0-9][0-9][0-9][0-9][0-9][0-9]'").run().changes;
+  if (cleared) console.log(`[migrate] cleared ${cleared} malformed pairing code(s)`);
+  db.prepare(`CREATE TRIGGER IF NOT EXISTS trg_devices_pairing_code_ins BEFORE INSERT ON devices
+    WHEN NEW.pairing_code IS NOT NULL AND (NEW.pairing_code = '' OR NEW.pairing_code GLOB '*[^0-9A-Za-z_-]*')
+    BEGIN SELECT RAISE(ABORT, 'INVALID_PAIRING_CODE'); END`).run();
+  db.prepare(`CREATE TRIGGER IF NOT EXISTS trg_devices_pairing_code_upd BEFORE UPDATE OF pairing_code ON devices
+    WHEN NEW.pairing_code IS NOT NULL AND (NEW.pairing_code = '' OR NEW.pairing_code GLOB '*[^0-9A-Za-z_-]*')
+    BEGIN SELECT RAISE(ABORT, 'INVALID_PAIRING_CODE'); END`).run();
 });
 
 /*
@@ -6345,4 +6689,5 @@ try {
 // that sets it runs at require time, well above this line, so the value is already final here.
 module.exports = { db, pruneTelemetry, pruneTelemetryRetention, pruneScreenshots, pruneStatusLog, getMaintenanceStats,
                    playsMigrationTouched: _playsMigrationTouched, _migrateWallSchedules: migrateWallSchedules,
-                   _migrateAudienceSegments: migrateAudienceSegments, _migrateVideoVariantKinds: migrateVideoVariantKinds };
+                   _migrateAudienceSegments: migrateAudienceSegments, _migrateVideoVariantKinds: migrateVideoVariantKinds,
+                   _migratePlayLogHourlyWidgetKey: migratePlayLogHourlyWidgetKey };

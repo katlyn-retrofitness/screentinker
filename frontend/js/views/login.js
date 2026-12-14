@@ -111,6 +111,8 @@ export async function render(container) {
         </div>
 
         <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:var(--radius-lg);padding:24px">
+          <!-- QA pass 3 (journey-f1): opened from an invite link, say who invited them to what. -->
+          <div id="inviteWelcome" hidden style="background:var(--bg-secondary);border:1px solid var(--accent);border-radius:var(--radius);padding:12px;margin-bottom:16px;font-size:13px"></div>
           <!-- Local Auth Form -->
           <div id="localAuthForm">
             <div class="form-group">
@@ -136,6 +138,16 @@ export async function render(container) {
             <div class="form-group">
               <label>${t('auth.name')}</label>
               <input type="text" id="loginName" class="input" placeholder="${t('auth.placeholder_name')}">
+            </div>
+            ` : ''}
+            ${isSetup && config.setup_code_required ? `
+            <!-- A fresh self-hosted server: the first account needs the one-time code the server
+                 printed in its log (server/lib/setup-code.js). -->
+            <div class="form-group">
+              <label for="setupCode">${esc(t('auth.setup_code_label'))}</label>
+              <input type="text" id="setupCode" class="input" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="40" placeholder="XXXX-XXXX-XXXX" style="letter-spacing:2px;font-family:monospace">
+              <p style="color:var(--text-muted);font-size:12px;margin-top:6px">${esc(t('auth.setup_code_hint'))}</p>
+              <p style="color:var(--text-muted);font-size:12px;margin-top:4px;overflow-wrap:anywhere">${SETUP_LOG_COMMANDS.map((c) => `<code>${esc(c)}</code>`).join(' &middot; ')}</p>
             </div>
             ` : ''}
             <button class="btn btn-primary" id="loginBtn" style="width:100%;justify-content:center;padding:10px">
@@ -286,6 +298,10 @@ export async function render(container) {
   setupHandlers(container, config, isSetup, passkeyUsable);
 }
 
+// Where a self-hoster finds the first-run setup code: the unit the setup scripts install, the one
+// the README's manual install names, and Docker. Commands, not prose, so they are not translated.
+const SETUP_LOG_COMMANDS = ['journalctl -u screentinker-server', 'journalctl -u screentinker', 'docker compose logs screentinker'];
+
 function setupHandlers(container, config, isSetup, passkeyUsable = false) {
   const showError = (msg) => {
     const el = document.getElementById('loginError');
@@ -318,6 +334,29 @@ function setupHandlers(container, config, isSetup, passkeyUsable = false) {
   // Local login/register
   if (isSetup) {
     document.getElementById('loginBtn')?.addEventListener('click', () => doRegister(true));
+    /*
+     * First-run setup through single sign-on: the setup code is checked BEFORE the trip to the
+     * identity provider (POST /api/auth/setup/verify leaves a short-lived signed cookie that the
+     * account creation at the end of it requires). Capture phase, so it runs before the default
+     * navigation and before the Manager app hand-off.
+     */
+    if (config.setup_code_required && !container.dataset.setupSsoBound) {
+      container.dataset.setupSsoBound = '1';
+      container.addEventListener('click', async (e) => {
+        const a = e.target.closest && e.target.closest('a[href^="/api/auth/oidc/"], a[href^="/api/auth/saml/"]');
+        if (!a) return;
+        e.preventDefault();
+        e.stopImmediatePropagation(); // the Manager app hand-off below listens on the same element
+        const code = (setupCodeField().setup_code || '');
+        if (!code) { showError(t('auth.setup_code_needed')); document.getElementById('setupCode')?.focus(); return; }
+        try {
+          const res = await fetch('/api/auth/setup/verify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ setup_code: code }) });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) { showError(data.error || t('auth.setup_code_needed')); return; }
+          startSso(a.getAttribute('href'));
+        } catch { showError(t('auth.error_registration_failed')); }
+      }, true);
+    }
   } else {
     /*
      * Identifier-first. The button is "Next" until an address has been submitted: we ask the server
@@ -349,6 +388,8 @@ function setupHandlers(container, config, isSetup, passkeyUsable = false) {
     });
     document.getElementById('registerBtn')?.addEventListener('click', () => doRegister(false));
   }
+
+  if (!isSetup) showInviteWelcome();
 
   // Enter key on password field
   document.getElementById('loginPassword')?.addEventListener('keydown', async (e) => {
@@ -655,6 +696,12 @@ function setupHandlers(container, config, isSetup, passkeyUsable = false) {
     return {};
   }
 
+  // The one-time setup code, when this first-run page asks for one.
+  function setupCodeField() {
+    const el = document.getElementById('setupCode');
+    return el ? { setup_code: el.value.trim() } : {};
+  }
+
   async function doRegister(isFirstUser) {
     const email = document.getElementById(isFirstUser ? 'loginEmail' : 'regEmail').value.trim();
     const password = document.getElementById(isFirstUser ? 'loginPassword' : 'regPassword').value;
@@ -666,7 +713,7 @@ function setupHandlers(container, config, isSetup, passkeyUsable = false) {
       const res = await fetch('/api/auth/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password, name, ...signupSource() })
+        body: JSON.stringify({ email, password, name, ...(isFirstUser ? setupCodeField() : {}), ...signupSource(), ...pendingInviteField() })
       });
       const data = await res.json();
       if (!res.ok) { showError(data.error); return; }
@@ -1104,7 +1151,7 @@ function setupHandlers(container, config, isSetup, passkeyUsable = false) {
       'verification_failed', 'provider_refused', 'provider_unavailable', 'unknown_provider',
       'registration_disabled', 'account_exists_local', 'subject_mismatch', 'server_error',
       'domain_not_allowed', 'account_exists_other_provider', 'sso_required', 'saml_transient_nameid', 'account_disabled',
-      'removed_from_org'];
+      'setup_code_required', 'removed_from_org'];
     const key = known.includes(ssoError) ? `auth.sso_err_${ssoError}` : 'auth.sso_failed';
     showToast(t(key), 'error');
   }
@@ -1141,3 +1188,50 @@ function onAuthSuccess(data) {
 }
 
 export function cleanup() {}
+
+/*
+ * QA pass 3 (journey-f1): an invite link opened while signed out is stashed by app.js
+ * (pending_invite) and lands here. Say who invited them to which workspace and as what, fill in the
+ * address the invite is for, and open Create account (most invitees are new; "Back to sign in" is
+ * right under it). The server never says whether an account exists for the address.
+ */
+function pendingInviteId() {
+  try { return (JSON.parse(localStorage.getItem('pending_invite') || 'null') || {}).inviteId || null; } catch { return null; }
+}
+// Sent with a sign-up so an invited person can register on a server with public sign-up off.
+function pendingInviteField() {
+  const id = pendingInviteId();
+  return typeof id === 'string' && id ? { invite_id: id } : {};
+}
+
+async function showInviteWelcome() {
+  const inviteId = pendingInviteId();
+  if (!inviteId) return;
+  let inv = null;
+  try {
+    const r = await fetch(`/api/auth/invite-preview/${encodeURIComponent(inviteId)}`);
+    if (r.ok) inv = await r.json();
+  } catch { inv = null; }
+  const box = document.getElementById('inviteWelcome');
+  if (!inv || !box) return;
+  const role = t(`members.role.${['workspace_admin', 'workspace_editor', 'workspace_viewer'].includes(inv.role) ? inv.role : 'workspace_editor'}`);
+  const strong = document.createElement('strong');
+  strong.textContent = inv.invited_by
+    ? t('auth.invite.welcome', { who: inv.invited_by, workspace: inv.workspace_name || '', role })
+    : t('auth.invite.welcome_anon', { workspace: inv.workspace_name || '', role });
+  const line = document.createElement('div');
+  line.style.cssText = 'margin-top:4px;color:var(--text-secondary)';
+  line.textContent = t('auth.invite.next_register', { email: inv.email || '' });
+  box.replaceChildren(strong, line);
+  box.hidden = false;
+  for (const id of ['loginEmail', 'regEmail']) {
+    const el = document.getElementById(id);
+    if (el && !el.value && inv.email) el.value = inv.email;
+  }
+  // Public sign-up off: the invite still lets this address register (routes/auth.js /register).
+  if (document.getElementById('registerForm')) {
+    document.getElementById('localAuthForm').style.display = 'none';
+    document.getElementById('registerForm').style.display = 'block';
+    document.getElementById('regName')?.focus();
+  }
+}

@@ -327,8 +327,8 @@ router.delete('/:id', requireGroupWrite, (req, res) => {
       const insert = db.prepare(`
           INSERT INTO schedules (id, user_id, workspace_id, device_id, group_id, zone_id, content_id,
           widget_id, layout_id, playlist_id, title, start_time, end_time, timezone,
-          recurrence, recurrence_end, priority, enabled, color, created_at, updated_at)
-          VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          recurrence, recurrence_end, priority, enabled, color, created_at, updated_at, timezone_explicit)
+          VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
 
       for (const schedule of groupSchedules) {
@@ -341,7 +341,8 @@ router.delete('/:id', requireGroupWrite, (req, res) => {
             schedule.layout_id, schedule.playlist_id, schedule.title,
             schedule.start_time, schedule.end_time, schedule.timezone,
             schedule.recurrence, schedule.recurrence_end, schedule.priority,
-            schedule.enabled, schedule.color, schedule.created_at, schedule.updated_at
+            schedule.enabled, schedule.color, schedule.created_at, schedule.updated_at,
+            schedule.timezone_explicit ? 1 : 0
           );
         }
         converted++;
@@ -402,7 +403,11 @@ router.get('/:id/devices', requireGroupRead, (req, res) => {
    * existing hole. Same list treatment as GET /api/devices — see lib/device-sanitize.js, whose
    * docblock this route was quietly contradicting.
    */
-  res.json(devices.map(stripDeviceSecretsForList));
+  // The same shape GET /api/devices gives a screen (the Device schema): tags as a list and the
+  // RESOLVED capability set, not the raw JSON text of the columns.
+  const { parseTags } = require('../lib/content-tags');
+  const playerCapabilities = require('../lib/player-capabilities');
+  res.json(devices.map((d) => ({ ...stripDeviceSecretsForList(d), capabilities: playerCapabilities.capabilitiesFor(d), tags: parseTags(d.tags) })));
 });
 
 // Add device to group. If the group has a playlist set (via the assign-playlist

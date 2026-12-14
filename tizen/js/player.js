@@ -209,6 +209,30 @@ function stQueueChime(reg, data) {
 var HOLD_MIME = 'application/x-st-hold';
 function stIsHold(it) { return !!(it && it.mime_type === HOLD_MIME); }
 function stHoldMode(it) { return it && it.remote_url === 'hold://freeze' ? 'freeze' : 'blank'; }
+/*
+ * The name a play is recorded under (play_start content_name), QA devices-p6-4. _logPlay sent
+ * item.filename || 'Unknown', and every widget (an emergency alert card included) has a null filename,
+ * so Reports listed it as "Unknown". The native Pi player's rule (logic/display_name.py, #1227): the
+ * filename, else widget_name, name or title; an alert card reads "Emergency alert: <name>" (or just
+ * "Emergency alert"), the alert's headline (alert_headline) taking the place of <name> when it has one;
+ * else the widget type or MIME type, else "content"; never a stream address.
+ */
+function stPlayName(it) {
+  if (!it) return '';
+  var keys = ['filename', 'widget_name', 'name', 'title'], name = '';
+  function usable(v) {
+    var t = typeof v === 'string' ? v.replace(/^\s+|\s+$/g, '') : '';
+    return (!t || t.indexOf('://') !== -1) ? '' : t.slice(0, 200);
+  }
+  for (var i = 0; i < keys.length && !name; i++) name = usable(it[keys[i]]);
+  // QA pass 7: an alert card names the alert it shows (its headline) when the server sent one.
+  if (it.widget_type === 'cap_alert' && usable(it.alert_headline)) name = usable(it.alert_headline);
+  if (it.widget_type === 'cap_alert' || it.interrupt === true) {
+    if (!name) return 'Emergency alert';
+    return name.toLowerCase().indexOf('emergency alert') === 0 ? name : ('Emergency alert: ' + name).slice(0, 200);
+  }
+  return name || usable(it.widget_type) || usable(it.mime_type) || 'content';
+}
 
 /*
  * An uploaded audio file (MP3, M4A, Ogg, WAV, FLAC). Uploads have always accepted these, but no
@@ -371,6 +395,10 @@ function PlaylistPlayer(stageEl, getBase, getDeviceId) {
   // 3.0 campaigns (js/campaign.js): a full-screen campaign step plays its one item through this
   // player, and its end (or its dwell) calls _stepDone instead of moving to a next item.
   this._stepDone = null;
+  // tizen-portrait-mute: the TV's own mute, which the AVPlay paths use for a muted item (AVPlay has
+  // no mute of its own). A run that ended with it on (a crash, a power cut) left a note: undo it.
+  this._avMuted = false;
+  this._recoverAvMute();
 }
 
 /*
@@ -682,6 +710,7 @@ PlaylistPlayer.prototype.stop = function () {
   this._deferredRotation = false; this._deferredSuccessorId = null;
   this.clearStage();
   // Proof-of-play: close the open row so its duration is recorded on teardown.
+  this._stopPlayLoop();
   if (this._loggedItem) { this._logPlay('play_end', this._loggedItem, true); this._loggedItem = null; }
 };
 
@@ -839,6 +868,8 @@ PlaylistPlayer.prototype._releaseSoloHold = function (item) {
     var mime = item.mime_type || '';
     var v = this.currentVideoEl;
     this._soloReleased = true;
+    // It rotates now: its play ends when it leaves the screen (playCurrent), not once per loop.
+    this._stopPlayLoop();
     if (mime === 'video/hls') {
       if (v) { v.loop = false; v.onended = function () { self.advance(); }; }
       if (Number(item.duration_sec) > 0) this.schedule(this.durationMs(item));
@@ -997,6 +1028,7 @@ PlaylistPlayer.prototype.playStep = function (item, onDone) {
   // playCurrent closes only a DIFFERENT outgoing item, and a campaign may show the same item object
   // again (a one-step campaign, or the same step after a wrap): close its row here so every step is
   // its own play.
+  this._stopPlayLoop();
   if (this._loggedItem) { this._logPlay('play_end', this._loggedItem, true); this._loggedItem = null; }
   this._stepDone = typeof onDone === 'function' ? onDone : null;
   this.items = item ? [item] : [];
@@ -1015,6 +1047,28 @@ PlaylistPlayer.prototype.endStep = function () {
   this._forceRender = true;
 };
 
+/*
+ * QA devices-p6-3 on the full screen: a one-item playlist loops in place (no playCurrent per loop),
+ * so its one row stayed open and the server's stale-play sweep closed it at the item's length + 60 s
+ * (completed=0) while it kept playing. Once per slot (max(1, duration_sec || 10) s) the play is ended
+ * and a new one started: one closed row per loop, as the web player records a one-item playlist.
+ */
+PlaylistPlayer.prototype._armPlayLoop = function (item) {
+  var self = this;
+  this._stopPlayLoop();
+  if (typeof this.onPlayEvent !== 'function') return;   // nothing records plays (a preview, a test)
+  var slot = Math.max(1, Number(item.duration_sec) || 10) * 1000;
+  var t = this._playLoopTimer = setTimeout(function loop() {
+    if (self._playLoopTimer !== t || self._loggedItem !== item) return;
+    self._logPlay('play_end', item, true);
+    self._logPlay('play_start', item, false);
+    t = self._playLoopTimer = setTimeout(loop, slot);
+  }, slot);
+};
+PlaylistPlayer.prototype._stopPlayLoop = function () {
+  if (this._playLoopTimer) { clearTimeout(this._playLoopTimer); this._playLoopTimer = null; }
+};
+
 // Proof-of-play: build + forward a device:play-event payload via the onPlayEvent hook (set by app.js).
 // Widgets carry no content_id, so key on widget_id — keeping play_start/play_end consistent so the
 // row's duration closes. Mirrors server/player/index.html and the Android WebSocketService.
@@ -1026,7 +1080,7 @@ PlaylistPlayer.prototype._logPlay = function (event, item, completed) {
     device_id: this.getDeviceId(),
     event: event,
     content_id: cid || null,
-    content_name: item.filename || 'Unknown'
+    content_name: stPlayName(item)
   };
   if (event === 'play_start') payload.duration_sec = (item.duration_sec > 0 ? item.duration_sec : null);
   else payload.completed = !!completed;
@@ -1131,8 +1185,11 @@ PlaylistPlayer.prototype.playCurrent = function () {
 
   // Proof-of-play (parity with the web/Android players): close the outgoing item and open this one.
   // Wall followers don't log — the leader's single row represents the whole wall.
+  // The open play ALWAYS ends first, even when the same item is shown again (QA devices-p6-2: a start
+  // with no end opened a second row for one showing).
+  this._stopPlayLoop();
   if (!this.wallFollower) {
-    if (this._loggedItem && this._loggedItem !== item) this._logPlay('play_end', this._loggedItem, true);
+    if (this._loggedItem) this._logPlay('play_end', this._loggedItem, true);
     this._logPlay('play_start', item, false);
     this._loggedItem = item;
   }
@@ -1141,6 +1198,7 @@ PlaylistPlayer.prototype.playCurrent = function () {
   // A wall FOLLOWER also behaves "single": it holds the leader's current item
   // (looping, no auto-advance) and only switches when wall:sync says the index moved.
   var single = !this._stepDone && (this.wallFollower || (this.items.length === 1 && !this.anyScheduled()));
+  if (single && !this.wallFollower && item.log_play !== 0 && !stIsHold(item)) this._armPlayLoop(item);
   // load() releases a "single" render when items are added around it (_releaseSoloHold); it must
   // know whether THIS render was single, not guess from the old list's length.
   this._renderedSingle = single;
@@ -1211,6 +1269,64 @@ PlaylistPlayer.prototype.renderHold = function (item, single) {
   this._holdShowing = true;   // hasContentOnScreen(): a hold IS what is on screen (continuity)
   if (!single) this.schedule(Math.max(1, Number(item.duration_sec) || 10) * 1000);
 };
+
+/*
+ * QA devices-p5-3: a clip that cannot load while the server is unreachable is skipped within a few
+ * seconds. Tizen 4.0 has no offline media cache (js/media-cache.js), and an unreachable src raises no
+ * media error there, so the screen stayed black for the clip's length plus the 5 s net. Like the web
+ * player's armVideoStallWatchdog (#1210) this watches for PROGRESS, not a deadline: a moving
+ * currentTime, a new high in readyState or more buffered resets it. It only acts while the app says
+ * it is offline (isOffline, set by app.js from the socket), so a slow first load online keeps its net
+ * and a held copy that plays is never cut. Not on a wall follower (the leader moves it), and not while
+ * the app is suspended or hidden.
+ */
+PlaylistPlayer.prototype.VIDEO_OFFLINE_STALL_MS = 5000;
+PlaylistPlayer.prototype.VIDEO_STALL_POLL_MS = 1000;
+PlaylistPlayer.prototype.isOffline = function () { return false; };
+PlaylistPlayer.prototype._armVideoStallGuard = function (v, item) {
+  var self = this;
+  if (this._videoStallTimer) { clearInterval(this._videoStallTimer); this._videoStallTimer = null; }
+  if (this.wallFollower) return;
+  var timer = stWatchVideoOffline(v, item, {
+    stallMs: this.VIDEO_OFFLINE_STALL_MS, pollMs: this.VIDEO_STALL_POLL_MS,
+    current: function () { return self.currentVideoEl === v; },
+    held: function () { return self._suspended || self.held; },
+    offline: function () { return self.isOffline(); },
+    done: function () { if (self._videoStallTimer === timer) self._videoStallTimer = null; },
+    stalled: function () { self.skipSoon(); }
+  });
+  this._videoStallTimer = timer;
+};
+
+/*
+ * The progress watcher itself, shared by the full-screen player (above) and layout zones
+ * (ZoneRenderer.showItem). Polls every pollMs; any progress, a hold (opts.held, or the page hidden)
+ * or being online resets the quiet clock. After stallMs of quiet it reports, drops the src and calls
+ * opts.stalled(). It stops by itself once the clip ends, leaves the stage or is no longer current;
+ * opts.done() runs whenever it stops. Returns the interval id (clearInterval stops it early).
+ */
+function stWatchVideoOffline(v, item, opts) {
+  var lastT = Number(v.currentTime) || 0, maxRs = Number(v.readyState) || 0, maxBuf = -1, quietSince = Date.now();
+  var bufferedEnd = function () {
+    try { var b = v.buffered; return (b && b.length) ? b.end(b.length - 1) : 0; } catch (e) { return 0; }
+  };
+  var timer = setInterval(function () {
+    if (v.ended || !opts.current() || !v.parentNode || !(v.src || (v.getAttribute && v.getAttribute('src')))) {
+      clearInterval(timer); opts.done(); return;
+    }
+    var now = Date.now(), t = Number(v.currentTime) || 0, rs = Number(v.readyState) || 0, buf = bufferedEnd();
+    var held = opts.held() || (typeof document !== 'undefined' && document.hidden);
+    if (t !== lastT || rs > maxRs || buf > maxBuf || held || !opts.offline()) quietSince = now;
+    lastT = t; if (rs > maxRs) maxRs = rs; if (buf > maxBuf) maxBuf = buf;
+    if (now - quietSince < opts.stallMs) return;
+    clearInterval(timer); opts.done();
+    try { console.error('[media] video stalled offline (no progress for ' + Math.round((now - quietSince) / 1000)
+      + 's; readyState=' + rs + ' networkState=' + v.networkState + ') ' + (item && (item.content_id || item.remote_url) || '')); } catch (e) {}
+    try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {}
+    opts.stalled();
+  }, opts.pollMs);
+  return timer;
+}
 
 // Give a broken item ~2s then move on so the loop never wedges.
 PlaylistPlayer.prototype.skipSoon = function () {
@@ -1327,7 +1443,7 @@ PlaylistPlayer.prototype._texturableStageFrame = function () {
   var img = this.stage.querySelector('img');
   if (img && img.complete && img.naturalWidth > 0) return img;
   var v = this.stage.querySelector('video');
-  if (v && v.readyState >= 2 && v.videoWidth > 0) {
+  if (v && v.readyState >= 2 && v.videoWidth > 0 && this._videoFramesReadable(v)) {
     try {
       var w = this.stage.clientWidth || 1280, h = this.stage.clientHeight || 720;
       var mode = v.className === 'contain' ? 'contain' : (v.className === 'fill' ? 'fill' : 'cover');
@@ -1335,6 +1451,46 @@ PlaylistPlayer.prototype._texturableStageFrame = function () {
     } catch (e) { return null; }
   }
   return null;
+};
+// #1240: can this runtime read a video's pixels at all? Where <video> is composited on a hardware
+// plane, drawImage(video) succeeds, throws nothing and paints no picture: fully transparent on some
+// runtimes (BrightSign, the web player's videoFrameIsCapturable), opaque BLACK on the Tizen 7
+// emulator. The wipe then ran from or into that empty frame, and its opaque canvas sat over the video
+// plane: the change showed black for the length of the wipe. A 16x16 probe:
+//   - a pixel with some colour: frames arrive. Kept for the session (a property of the runtime).
+//   - every pixel transparent: no frames, ever. Kept too.
+//   - every pixel opaque pure black: no picture HERE. It may be a clip that really is black at this
+//     instant (a fade from black), so it is not kept: this change cuts, the next one asks again.
+// Unreadable: a video change keeps the outgoing frame up until the incoming clip can show, then
+// cuts; image-to-image still wipes.
+PlaylistPlayer.prototype._videoFramesReadable = function (v) {
+  if (this._videoReadable === true || this._videoReadable === false) return this._videoReadable;
+  if (!v || v.readyState < 2 || !v.videoWidth) return true;   // undecided: do not keep a guess
+  var verdict = 'none';
+  try {
+    var probe = document.createElement('canvas');
+    probe.width = 16; probe.height = 16;
+    var pctx = probe.getContext('2d');
+    if (pctx) {
+      pctx.drawImage(v, 0, 0, 16, 16);
+      try {
+        var data = pctx.getImageData(0, 0, 16, 16).data;
+        for (var i = 0; i < data.length; i += 4) {
+          if (data[i + 3] === 0) continue;
+          if (data[i] || data[i + 1] || data[i + 2]) { verdict = 'picture'; break; }
+          verdict = 'black';
+        }
+      } catch (e) { verdict = 'picture'; }   // SecurityError: the canvas is tainted, so pixels did land
+    }
+  } catch (e) { verdict = 'none'; }        // the draw itself failed: nothing landed
+  if (verdict === 'picture') { this._videoReadable = true; return true; }
+  if (verdict === 'none') this._videoReadable = false;
+  if (!this._videoUnreadableLogged) {
+    this._videoUnreadableLogged = true;
+    console.log('[transition] no video picture could be read (' + (verdict === 'none' ? 'transparent' : 'black') +
+      ', hardware plane?): video changes cut, image-to-image still wipes');
+  }
+  return false;
 };
 PlaylistPlayer.prototype._fitMode = function (item) {
   var f = String(item.fit_mode || item.fit || item.scale || 'cover').toLowerCase();
@@ -1344,9 +1500,18 @@ PlaylistPlayer.prototype._fitMode = function (item) {
 };
 // draw a source image onto a stage-sized canvas honoring the item's fit mode, so the transition frames
 // match the static <img>'s object-fit (no pop). Stays texturable iff the source is (else texImage2D throws).
-PlaylistPlayer.prototype._fitToCanvas = function (src, w, h, mode) {
-  var c = document.createElement('canvas'); c.width = w; c.height = h;
+// #1240: the wipe canvas is opaque (alpha:false), so whatever a frame leaves uncovered (the letterbox
+// of a contain fit, the clear parts of a PNG) came out BLACK for the length of the wipe, while the
+// stage shows the screen's background colour (#325) there before and after. `backdrop` paints that
+// colour under the frame. `into`: a canvas to draw into again (the live frame of a clip coming in)
+// instead of a new one per call.
+PlaylistPlayer.prototype._fitToCanvas = function (src, w, h, mode, backdrop, into) {
+  var c = into || document.createElement('canvas');
+  if (c.width !== w) c.width = w;
+  if (c.height !== h) c.height = h;
   var cx = c.getContext('2d');
+  if (backdrop) { cx.fillStyle = backdrop; cx.fillRect(0, 0, w, h); }
+  else if (into) cx.clearRect(0, 0, w, h);
   // a <video> exposes its intrinsic size as videoWidth/Height, not naturalWidth/width — check both,
   // else the divisor is 0 and drawImage paints NaN/blank.
   var iw = src.naturalWidth || src.videoWidth || src.width, ih = src.naturalHeight || src.videoHeight || src.height;
@@ -1355,6 +1520,19 @@ PlaylistPlayer.prototype._fitToCanvas = function (src, w, h, mode) {
   else { var s = (mode === 'cover') ? Math.max(w / iw, h / ih) : Math.min(w / iw, h / ih); dw = iw * s; dh = ih * s; }
   cx.drawImage(src, (w - dw) / 2, (h - dh) / 2, dw, dh);
   return c;
+};
+// #1240: the colour the stage shows behind content that does not fill it: #stage's (app.js
+// applyBackground sets it from background_color), else the body's, else black. Read when a wipe starts.
+PlaylistPlayer.prototype._wipeBackdrop = function () {
+  try {
+    var els = [this.stage, document.body];
+    for (var i = 0; i < els.length; i++) {
+      if (!els[i] || typeof getComputedStyle !== 'function') continue;
+      var b = getComputedStyle(els[i]).backgroundColor;
+      if (b && b !== 'transparent' && !/^rgba\(.*,\s*0\)$/.test(b)) return b;
+    }
+  } catch (e) {}
+  return '#000';
 };
 // ONE persistent WebGL renderer, reused for every transition. A context per transition leaks GPU
 // contexts and chokes real hardware after a few; detaching the canvas between transitions keeps the
@@ -1379,7 +1557,13 @@ PlaylistPlayer.prototype._getGlTransition = function () {
 // schedule/preload. onStart() runs once the wipe is committed (the image path schedules its dwell there
 // for overlap timing; video advances on 'ended'). Any setup failure / missing runtime / tainted source
 // calls hardCut() — never a blank stage. dwellMs bounds the wipe so it can't outlast an image's dwell.
-PlaylistPlayer.prototype._runGlWipe = function (fromFrame, toTex, t, item, dwellMs, onStart, mount, hardCut) {
+//
+// live (#1240): the incoming <video>, PLAYING (muted, off the page). Its current frame replaces the
+// `to` texture on every wipe frame, so the clip coming in moves through the wipe instead of standing
+// still on its first frame for the whole wipe and only then starting. A frame that takes too long to
+// copy (a weak GPU) pauses the clip where it is and the rest of the wipe holds that frame, which is
+// the old behaviour from there on.
+PlaylistPlayer.prototype._runGlWipe = function (fromFrame, toTex, t, item, dwellMs, onStart, mount, hardCut, live) {
   var self = this, stage = this.stage;
   var effect = t.effects[Math.floor(Math.random() * t.effects.length)];   // vary among the chosen effects
   var src = effect && window.__TRANSITION_SHADERS[effect.shader];
@@ -1388,9 +1572,25 @@ PlaylistPlayer.prototype._runGlWipe = function (fromFrame, toTex, t, item, dwell
   var canvas = gl.canvas, renderer = gl.renderer;
   var mode = this._fitMode(item);
   var w = stage.clientWidth || 1280, h = stage.clientHeight || 720;
-  var raf = 0, startTs = 0, done = false, deadline = 0;
+  var raf = 0, startTs = 0, done = false, deadline = 0, liveCanvas = null;
+  var backdrop = this._wipeBackdrop();
+  var stopLive = function () {
+    if (!live) return;
+    try { live.pause(); } catch (e) {}                       // hold the clip on the frame the wipe shows
+    live = null;
+  };
+  var refreshLive = function () {
+    if (!live || live.readyState < 2 || !live.videoWidth) return;
+    var t0 = Date.now();
+    try {
+      liveCanvas = self._fitToCanvas(live, w, h, mode, backdrop, liveCanvas);
+      renderer.setTo(liveCanvas);
+    } catch (e) { stopLive(); return; }
+    if (Date.now() - t0 > 30) stopLive();                    // too slow here: the rest of the wipe holds this frame
+  };
   var finish = function () {
     if (done) return; done = true;
+    live = null;
     if (raf) cancelAnimationFrame(raf);
     if (deadline) clearTimeout(deadline);
     if (self._glTxAbort === finish) self._glTxAbort = null;
@@ -1399,8 +1599,8 @@ PlaylistPlayer.prototype._runGlWipe = function (fromFrame, toTex, t, item, dwell
   };
   try {
     renderer.resize(w, h);                                    // size the persistent canvas to the stage
-    renderer.setFrom(self._fitToCanvas(fromFrame, w, h, mode)); // throws (SecurityError) on a tainted source
-    renderer.setTo(self._fitToCanvas(toTex, w, h, mode));
+    renderer.setFrom(self._fitToCanvas(fromFrame, w, h, mode, backdrop)); // throws (SecurityError) on a tainted source
+    renderer.setTo(self._fitToCanvas(toTex, w, h, mode, backdrop));
     renderer.setShader(src);                                  // throws on a bad shader
     renderer.render(0, effect.params);
   } catch (e) { try { if (canvas.parentNode) canvas.parentNode.removeChild(canvas); } catch (x) {} hardCut(); return; }
@@ -1415,6 +1615,7 @@ PlaylistPlayer.prototype._runGlWipe = function (fromFrame, toTex, t, item, dwell
     if (renderer.lost) { finish(); return; }
     if (!startTs) startTs = ts;
     var p = Math.min(1, (ts - startTs) / durMs);
+    refreshLive();
     if (!renderer.render(p, effect.params)) { finish(); return; }
     if (p >= 1) { finish(); return; }
     raf = requestAnimationFrame(frame);
@@ -1439,9 +1640,9 @@ PlaylistPlayer.prototype._runImageTransition = function (fromImg, toImg, t, item
     swapPlain);                                               // hardCut
 };
 // Landscape VIDEO target (image→video / video→video): warm-play the incoming clip MUTED offscreen until
-// its first frame is PRESENTED (a just-'loadeddata' <video> won't reliably drawImage), freeze it,
-// snapshot that frame as the wipe's `to`, run the wipe, then swap in + resume the real <video> from that
-// same frame. Every failure path hard-cuts to a plain video mount. Only reached for landscape (portrait
+// its first frame is PRESENTED (a just-'loadeddata' <video> won't reliably drawImage), snapshot that
+// frame as the wipe's `to`, run the wipe with the clip still playing (#1240: the wipe redraws its
+// current frame, see _runGlWipe `live`), then swap in the real <video> where it has got to. Every failure path hard-cuts to a plain video mount. Only reached for landscape (portrait
 // video rides the AVPlay hardware plane, which can't be textured — always a hard cut there).
 PlaylistPlayer.prototype.renderVideoBuffered = function (item, single) {
   var self = this, stage = this.stage;
@@ -1472,6 +1673,11 @@ PlaylistPlayer.prototype.renderVideoBuffered = function (item, single) {
     v.onended = function () { if (!single || self._soloReleased) self.advance(); };
     v.onerror = function () { self.skipSoon(); };
     var p = v.play(); if (p && p.catch) p.catch(function () {});
+    // The clip warmed MUTED; mounted, it takes the item's mute and the screen's volume, as the plain
+    // path does. A clip still playing from the live wipe fires no 'play' here, so app.js's volume
+    // listener never sees it either.
+    self._applyClipAudio(v, item);
+    self._armVideoStallGuard(v, item);                       // QA devices-p5-3: an unreachable clip offline
     if (!single || self._soloReleased) {
       if ((item.mime_type || '') === 'video/hls') {
         // Live HLS never ends: duration_sec is its dwell, 0 stays on the channel (renderVideo's rule).
@@ -1486,18 +1692,27 @@ PlaylistPlayer.prototype.renderVideoBuffered = function (item, single) {
     if (done) return; done = true;
     if (watchdog) clearTimeout(watchdog);
     if (stale()) { abandon(); return; }                     // superseded before the wipe even started
-    try { v.pause(); } catch (e) {}                          // hold at the snapshot frame; mountVideo resumes here
     var w = stage.clientWidth || 1280, h = stage.clientHeight || 720;
     var to = null;
-    if (v.readyState >= 2 && v.videoWidth > 0) { try { to = self._fitToCanvas(v, w, h, self._fitMode(item)); } catch (e) { to = null; } }
+    if (v.readyState >= 2 && v.videoWidth > 0 && self._videoFramesReadable(v)) { try { to = self._fitToCanvas(v, w, h, self._fitMode(item)); } catch (e) { to = null; } }
     if (from && to && t && t.effects && t.effects.length && self._transitionRuntimeReady()) {
-      self._runGlWipe(from, to, t, item, t.durationMs + 200, function () {}, mountVideo, mountVideo);
+      // #1240: the clip keeps playing (muted) through the wipe, which draws its current frame each
+      // time, so it does not stand still on its first frame for the whole wipe. Not a clip that
+      // would end before the wipe does (its 'ended' is not wired until mountVideo): that one is held
+      // on its first frame, as before.
+      var left = (v.duration || 0) - (v.currentTime || 0);
+      var keepPlaying = !isFinite(v.duration) || left > (t.durationMs + 500) / 1000;
+      if (!keepPlaying) { try { v.pause(); } catch (e) {} }  // hold at the snapshot frame; mountVideo resumes here
+      self._runGlWipe(from, to, t, item, t.durationMs + 200, function () {}, mountVideo, mountVideo, keepPlaying ? v : null);
     } else {
+      try { v.pause(); } catch (e) {}                        // no wipe: mountVideo resumes from this frame
       mountVideo();
     }
   };
   var armFrame = function () {
-    if ('requestVideoFrameCallback' in v) v.requestVideoFrameCallback(function () { onFirstFrame(); });
+    // #1240: the Tizen 7 runtime never calls requestVideoFrameCallback for a <video> that is not in
+    // the page, so the change waited for the 800 ms watchdog. A timer backs it up (onFirstFrame runs once).
+    if ('requestVideoFrameCallback' in v) { v.requestVideoFrameCallback(function () { onFirstFrame(); }); setTimeout(onFirstFrame, 300); }
     else setTimeout(onFirstFrame, 150);
   };
   v.addEventListener('loadeddata', function () { var p = v.play(); if (p && p.then) p.then(armFrame).catch(armFrame); else armFrame(); }, { once: true });
@@ -1505,6 +1720,21 @@ PlaylistPlayer.prototype.renderVideoBuffered = function (item, single) {
   watchdog = setTimeout(function () { if (done) return; done = true; if (stale()) { abandon(); return; } mountVideo(); }, 800); // cold/slow clip -> hard cut
   v.src = this.contentUrl(item);
   v.load();
+};
+// The item's mute (#129) and the screen's media volume, on a clip that warmed muted. Mute is applied
+// once the clip plays (a reused or warmed clip may already be playing: then at once), so autoplay is
+// never refused; a wall follower stays silent. The volume is app.js's media level
+// (window.__stChimeMediaVolume: null when the TV's own volume took it, or when none was set).
+PlaylistPlayer.prototype._applyClipAudio = function (v, item) {
+  var self = this;
+  var apply = function () {
+    try { v.muted = self.wallFollower ? true : !!(item && item.muted); } catch (e) {}
+    var mv = null;
+    try { mv = typeof window.__stChimeMediaVolume === 'function' ? window.__stChimeMediaVolume() : null; } catch (e) {}
+    if (typeof mv === 'number' && isFinite(mv)) { try { v.volume = Math.max(0, Math.min(1, mv)); } catch (e) {} }
+  };
+  v.addEventListener('playing', apply, { once: true });
+  if (!v.paused && v.readyState >= 2) apply();
 };
 // A landscape video will composite into the wipe iff it carries a transition, the runtime is ready, and
 // there's a texturable frame on stage. Portrait/flipped video uses the AVPlay hardware plane (untexturable)
@@ -1517,7 +1747,13 @@ PlaylistPlayer.prototype._videoWillComposite = function (item) {
   var t = item.transition;
   if (!(t && t.effects && t.effects.length)) return false;
   if (!this._transitionRuntimeReady()) return false;
-  return this._hasStageFrame();
+  if (!this._hasStageFrame()) return false;
+  // #1240: an outgoing clip whose picture cannot be read (a hardware plane) cannot be wiped from, and
+  // warming the incoming clip off the page there took the plane: the screen went black for the 800 ms
+  // watchdog while the clip played unseen, and it came in half a second late. Such a change takes the
+  // plain path, as a change without a transition does.
+  var v = this.stage.querySelector('img') ? null : this.stage.querySelector('video');
+  return !v || this._videoFramesReadable(v);
 };
 
 PlaylistPlayer.prototype.setOrientation = function (o) { this.orientation = o || 'landscape'; };
@@ -1540,6 +1776,10 @@ PlaylistPlayer.prototype.renderVideoAv = function (item, single) {
   // currentVideoEl stays null: wall/group-sync per-frame drift needs an HTML5 element; portrait
   // signage is solo-first, and the schedule engine still drives index/position via gotoIndex.
   this.currentVideoEl = null;
+  // tizen-portrait-mute: the item's mute (#129). AVPlay has none of its own, so it is the TV's mute,
+  // on only while this muted clip plays; avStop (every way out of AVPlay) puts it back. Set before
+  // open so a muted clip never makes a sound. A wall follower is silent, as on the other paths.
+  this._setAvMute(this.wallFollower ? true : !!item.muted);
   try { webapis.avplay.close(); } catch (e) {}            // reset any prior session
   try {
     webapis.avplay.open(url);
@@ -1582,6 +1822,10 @@ PlaylistPlayer.prototype.renderVideoAv = function (item, single) {
 PlaylistPlayer.prototype.suspend = function () {
   this._suspended = true;
   if (this.avActive) { try { webapis.avplay.suspend(); } catch (e) {} }
+  // The TV's mute is the whole TV's: an app or an input the viewer switches to must not come up
+  // muted by our clip. Put back while hidden, turned on again on show.
+  this._avMuteOnResume = this._avMuted;
+  this._restoreAvMute();
   var media = this._mediaEls();
   for (var i = 0; i < media.length; i++) {
     var m = media[i];
@@ -1596,7 +1840,9 @@ PlaylistPlayer.prototype.resume = function (onReplay) {
   var replay = false;
   if (this.avActive) {
     try { webapis.avplay.restore(); } catch (e) { replay = true; }
+    if (this._avMuteOnResume) this._setAvMute(true);
   }
+  this._avMuteOnResume = false;
   var list = this._mediaEls();
   if (this._bedEl) list.push(this._bedEl);
   for (var i = 0; i < list.length; i++) {
@@ -1627,12 +1873,122 @@ PlaylistPlayer.prototype.avFallback = function (item) {
 };
 
 PlaylistPlayer.prototype.avStop = function () {
+  this._restoreAvMute();   // the TV mute the AVPlay paths set for a muted item (tv2-4, portrait)
   if (!this.avActive) return;
   try { webapis.avplay.stop(); } catch (e) {}
   try { webapis.avplay.close(); } catch (e) {}
   var obj = document.getElementById('avPlayer');
   if (obj) obj.style.display = 'none';
   this.avActive = false;
+};
+
+/*
+ * QA tv2-4: this wall panel's slice of a landscape video through AVPlay: setDisplayRect where the
+ * slice is visible, setVideoRoi for the part of the frame that belongs there (js/wall-video-crop.js
+ * says why and when). A hard cut, like the other AVPlay path. currentVideoEl is a small adapter over
+ * AVPlay, so the wall relay still reads (leader) and corrects (follower) the position: a seek when
+ * it drifts more than 0.3 s; AVPlay has no fine rate nudge. Any failure turns the path off for this
+ * session and plays the item on the normal <video> path. ⚠️ Needs a check on a real panel.
+ */
+PlaylistPlayer.prototype.renderVideoWallCrop = function (item, single) {
+  var self = this;
+  var url = this.contentUrl(item);
+  if (!url) { this.skipSoon(); return; }
+  var C = window.StWallVideoCrop, c = this.wallCrop;
+  var r = C.displayRect(c.dest), roi = c.roi;
+  this.clearStage();   // playCurrent may have kept the outgoing frame for a wipe this path does not do
+  var av = webapis.avplay;
+  var seq = this._playSeq;
+  var failed = false;
+  var fail = function (why) {
+    if (failed || seq !== self._playSeq) return;
+    failed = true;
+    try { console.warn('[wall] AVPlay crop failed (' + why + '), using <video> from now on'); } catch (e) {}
+    self._wallCropOff = true;
+    self.avStop();
+    self._restoreAvMute();
+    self.renderVideo(item, single);
+  };
+  var adapter = {
+    loop: !!single, onended: null, paused: false, volume: 1, _muted: true, playbackRate: 1,
+    play: function () { try { av.play(); adapter.paused = false; } catch (e) {} },
+    pause: function () { try { av.pause(); adapter.paused = true; } catch (e) {} }
+  };
+  try {
+    Object.defineProperty(adapter, 'currentTime', {
+      get: function () { try { return (Number(av.getCurrentTime()) || 0) / 1000; } catch (e) { return 0; } },
+      set: function (sec) { try { av.seekTo(Math.max(0, Math.round(Number(sec) * 1000))); } catch (e) {} }
+    });
+    Object.defineProperty(adapter, 'duration', {
+      get: function () { try { var d = Number(av.getDuration()) / 1000; return d > 0 ? d : NaN; } catch (e) { return NaN; } }
+    });
+    // Muting is the TV's own audio (AVPlay has none of its own). A follower is always silent.
+    Object.defineProperty(adapter, 'muted', {
+      get: function () { return adapter._muted; },
+      set: function (m) { adapter._muted = self.wallFollower ? true : !!m; self._setAvMute(adapter._muted); }
+    });
+  } catch (e) { fail('adapter'); return; }
+  try { av.close(); } catch (e) {}
+  try {
+    av.open(url);
+    var obj = document.getElementById('avPlayer');
+    if (obj) obj.style.display = 'block';
+    av.setDisplayRect(r.x, r.y, r.w, r.h);
+    try { av.setDisplayMethod('PLAYER_DISPLAY_MODE_FULL_SCREEN'); } catch (e) {}   // fill, as object-fit: fill in wall mode
+    av.setListener({
+      onstreamcompleted: function () {
+        if (seq !== self._playSeq) return;
+        if (adapter.loop) { try { av.seekTo(0); av.play(); } catch (e) { fail('loop'); } }
+        else if (typeof adapter.onended === 'function') adapter.onended();
+        else self.advance();
+      },
+      onerror: function () { fail('error'); }
+    });
+    this.avActive = true;
+    this.currentVideoEl = adapter;
+    av.prepareAsync(function () {
+      if (seq !== self._playSeq) return;
+      // setVideoRoi is allowed from READY: after prepare, before play.
+      try { av.setVideoRoi(roi.x, roi.y, roi.w, roi.h); } catch (e) { fail('roi'); return; }
+      try { av.play(); } catch (e) { fail('play'); return; }
+      adapter.muted = !!item.muted;   // the follower rule is in the setter
+    }, function () { fail('prepare'); });
+  } catch (e) { fail('open'); return; }
+  if (!single) {
+    adapter.onended = function () { self.advance(); };
+    var secs = Number(item.content_duration || item.duration_sec) || this.DEFAULT_DURATION;
+    this.schedule((secs + 5) * 1000);                        // safety net if 'ended' never fires
+  }
+};
+// The TV's own mute for an AVPlay item (the wall crop and portrait paths); put back on leaving it,
+// and only if this player turned it on: a TV the viewer had muted already stays muted. A note in
+// localStorage says the mute is ours, so a run that dies with it on is undone on the next start.
+var ST_AV_MUTE_KEY = 'st_av_tv_muted';
+PlaylistPlayer.prototype._setAvMute = function (m) {
+  try {
+    var ac = window.tizen && tizen.tvaudiocontrol;
+    if (!ac || typeof ac.setMute !== 'function') return;
+    if (m && !this._avMuted) {
+      var already = false;
+      try { already = typeof ac.isMute === 'function' && !!ac.isMute(); } catch (e) {}
+      if (already) return;   // the viewer's mute, not ours: never undone here
+      ac.setMute(true); this._avMuted = true;
+      try { localStorage.setItem(ST_AV_MUTE_KEY, '1'); } catch (e) {}
+    } else if (!m && this._avMuted) {
+      this._avMuted = false;
+      try { localStorage.removeItem(ST_AV_MUTE_KEY); } catch (e) {}
+      ac.setMute(false);
+    }
+  } catch (e) {}
+};
+PlaylistPlayer.prototype._restoreAvMute = function () { if (this._avMuted) this._setAvMute(false); };
+PlaylistPlayer.prototype._recoverAvMute = function () {
+  try {
+    if (localStorage.getItem(ST_AV_MUTE_KEY) !== '1') return;
+    localStorage.removeItem(ST_AV_MUTE_KEY);
+    var ac = window.tizen && tizen.tvaudiocontrol;
+    if (ac && typeof ac.setMute === 'function') ac.setMute(false);
+  } catch (e) {}
 };
 
 // 3.0 TV-safe video: an already-turned video in the unrotated layer (see _flatLayer). A hard cut —
@@ -1705,6 +2061,12 @@ PlaylistPlayer.prototype.renderVideo = function (item, single) {
   if ((this.orientation === 'portrait' || this.orientation === 'portrait-flipped') && this.avAvailable()) {
     return this.renderVideoAv(item, single);
   }
+  // QA tv2-4: a wall panel on Tizen 7+ crops its video slice at the source (js/wall-video-crop.js);
+  // the hardware plane would otherwise show the whole frame in the panel. Not live HLS (its dwell
+  // rules live in the <video> path below), and never again this session once it has failed.
+  if (this.wallCrop && !this._wallCropOff && (item.mime_type || '') !== 'video/hls' && this.avAvailable()) {
+    return this.renderVideoWallCrop(item, single);
+  }
   // Landscape: if this video has a transition and there's a texturable outgoing frame, wipe INTO it
   // (image→video / video→video). playCurrent skipped the pre-dispatch clearStage for exactly this case,
   // so the outgoing frame is still on stage to capture. Plain videos fall through to the proven path.
@@ -1728,12 +2090,11 @@ PlaylistPlayer.prototype.renderVideo = function (item, single) {
   v.style.cssText = ''; // clear the offscreen-hide style if reused
   this.stage.appendChild(v);
   var p = v.play(); if (p && p.catch) p.catch(function () {});
+  this._armVideoStallGuard(v, item);   // QA devices-p5-3: skip a clip that cannot load while offline
   // Audio parity (#129): honor per-item mute. Warm-play stays muted so autoplay can't be blocked,
   // then apply the real state once playing (Tizen is a privileged app, so unmuted playback is fine).
   // Wall followers stay muted — only the audio leader is unmuted by the dashboard/remote.
-  var applyMute = function () { try { v.muted = self.wallFollower ? true : !!item.muted; } catch (e) {} };
-  v.addEventListener('playing', applyMute, { once: true });
-  if (!v.paused && v.readyState >= 2) applyMute(); // a reused preload may already be playing
+  this._applyClipAudio(v, item);   // a reused preload may already be playing: then at once
   // Advance timing splits by whether the clip ENDS:
   //  - normal uploaded/remote video: 'ended' advances; the timer is only a safety net (duration + buf).
   //  - live HLS (video/hls): the stream never ends, so 'ended' never fires. duration_sec is DWELL:
@@ -1977,12 +2338,13 @@ PlaylistPlayer.prototype._bundleSkip = function (reg, mounted, reason) {
       try {
         this.onPlayEvent({
           device_id: this.getDeviceId(), event: 'play_end',
-          content_id: item.content_id || item.widget_id || null, content_name: item.filename || 'Unknown',
+          content_id: item.content_id || item.widget_id || null, content_name: stPlayName(item),
           completed: false, skipped: true, elapsed_ms: Math.max(0, Date.now() - this.itemStartedAt)
         });
       } catch (e) {}
     }
     this._loggedItem = null;   // so the next playCurrent sends no play_end for it
+    this._stopPlayLoop();
   }
   if (this.timer) { clearTimeout(this.timer); this.timer = null; }
   this._skipAdvancing = true;
@@ -2033,9 +2395,47 @@ function ZoneRenderer(stageEl, getBase, getDeviceId) {
   this.DEFAULT_DURATION = 10;
   this.MIN_DURATION = 3;
   // 3.0 campaigns: called with (item, zone) each time a zone shows an item (js/campaign.js records
-  // proof of play for it). null outside a campaign: an ordinary layout logs nothing here, as before.
+  // proof of play for it). null outside a campaign, where onPlayEvent below records the zone plays.
   this.onItemShow = null;
+  // QA devices-p6-1: proof of play for an ordinary multi-zone layout (set by app.js; a device:play-event
+  // payload goes in). Each zone records its own rows, keyed by zone_id, like the web player's zoneLogShow.
+  this.onPlayEvent = null;
+  // QA pass 7 devices-p7-2: a campaign layout step records its zones through the same rules
+  // (_zoneLogShow: ends, per-loop rows, end-all at clear) with { layoutId, emit } set here by
+  // js/campaign.js; each start then carries layout_id. null outside a campaign.
+  this.campaignLog = null;
+  this.playLoopTimers = {}; // zoneId -> a one-item zone's proof-of-play loop
+  this.stallTimers = {}; // zoneId -> offline stall watcher (QA devices-p5-3, stWatchVideoOffline)
 }
+
+/*
+ * QA devices-p5-3 in layout zones: a zone clip that cannot load while the server is unreachable is
+ * skipped within a few seconds, as the full-screen player does. app.js sets isOffline (the socket)
+ * and isHeld (the app is suspended: player.suspend paused every clip on the shared stage). Only a
+ * rotating zone is watched: a one-item zone has nothing to skip to, and dropping its src would leave
+ * it black after the server comes back. Zones never run on a wall follower (walls use
+ * WallZoneRenderer), so there is no follower case here.
+ */
+ZoneRenderer.prototype.VIDEO_OFFLINE_STALL_MS = PlaylistPlayer.prototype.VIDEO_OFFLINE_STALL_MS;
+ZoneRenderer.prototype.VIDEO_STALL_POLL_MS = PlaylistPlayer.prototype.VIDEO_STALL_POLL_MS;
+ZoneRenderer.prototype.isOffline = function () { return false; };
+ZoneRenderer.prototype.isHeld = function () { return false; };
+ZoneRenderer.prototype._stopStallWatch = function (zoneId) {
+  if (this.stallTimers && this.stallTimers[zoneId]) { clearInterval(this.stallTimers[zoneId]); this.stallTimers[zoneId] = null; }
+};
+ZoneRenderer.prototype._armZoneVideoStallGuard = function (zone, v, item, onStall) {
+  var self = this, zid = zone.id;
+  this._stopStallWatch(zid);
+  var timer = stWatchVideoOffline(v, item, {
+    stallMs: this.VIDEO_OFFLINE_STALL_MS, pollMs: this.VIDEO_STALL_POLL_MS,
+    current: function () { return self.videos[zid] === v && self.zones.indexOf(zone) !== -1; },
+    held: function () { return self.isHeld(); },
+    offline: function () { return self.isOffline(); },
+    done: function () { if (self.stallTimers[zid] === timer) self.stallTimers[zid] = null; },
+    stalled: onStall
+  });
+  this.stallTimers[zid] = timer;
+};
 
 ZoneRenderer.prototype.setTimezone = function (tz) { this.timezone = tz || null; };
 ZoneRenderer.prototype.active = function () { return this.zones.length > 0; };
@@ -2046,6 +2446,7 @@ ZoneRenderer.prototype.invalidate = function () { this.sig = ''; };
 ZoneRenderer.prototype.cancelAll = function () {
   for (var k in this.timers) { if (this.timers.hasOwnProperty(k) && this.timers[k]) clearTimeout(this.timers[k]); }
   this.timers = {};
+  for (var sk in this.stallTimers) { if (this.stallTimers.hasOwnProperty(sk)) this._stopStallWatch(sk); }
   // #624: a play-to-end YouTube zone's listener must not move a zone that is gone.
   var stops = this.ytStops || {};
   for (var z in stops) { if (stops.hasOwnProperty(z) && stops[z]) { try { stops[z](); } catch (e) {} } }
@@ -2053,6 +2454,8 @@ ZoneRenderer.prototype.cancelAll = function () {
 };
 
 ZoneRenderer.prototype.clear = function () {
+  // Every zone's open play ends: its last item leaves the screen.
+  for (var zi = 0; zi < this.zones.length; zi++) this._zoneEndPlay(this.zones[zi]);
   this.cancelAll();
   for (var k in this.videos) {
     if (this.videos.hasOwnProperty(k) && this.videos[k]) {
@@ -2093,7 +2496,8 @@ ZoneRenderer.prototype.render = function (layout, assignments) {
       w: zrNum(z.width_percent, 100), h: zrNum(z.height_percent, 100),
       z: zrNum(z.z_index, 0),
       sort: zrNum(z.sort_order, 0),   // the first zone (0) is the one that may sound, as on the web player
-      fit: z.fit_mode || 'cover'
+      fit: z.fit_mode || 'cover',
+      main: z.is_main === true || Number(z.is_main) === 1   // remote key focus starts here (QA devices-1, js/app.js)
     };
   });
 
@@ -2123,6 +2527,8 @@ ZoneRenderer.prototype.render = function (layout, assignments) {
     // ⚠️ NO FILL (#657). Every zone is saved with background_color "#000000" unless someone changes
     // it, and the web player and Android paint none in a layout zone: a full-screen zone holding a
     // transparent PNG is a frame over the zones beneath, not a black sheet. Wall zones keep theirs.
+    if (zone.main) div.setAttribute('data-st-main', '1');
+    div.setAttribute('data-st-zone', '1');   // remote key focus follows the zone (js/app.js keyFocusFrame)
     self.stage.appendChild(div);
     zone.el = div;
 
@@ -2208,8 +2614,55 @@ ZoneRenderer.prototype.contentUrl = function (item) {
     + (item.content_rev ? '?rev=' + encodeURIComponent(item.content_rev) : '');
 };
 
+/*
+ * Zone proof of play (QA devices-p6-1, p6-3). The zone's previous item ends, then the one it shows now
+ * starts (not a hold, not log_play 0, not while a campaign records the zone through onItemShow). A
+ * zone that holds one item never shows another, so once per slot (max(1, duration_sec || 10) s) its
+ * play is ended and a new one started; the server's stale-play sweep would otherwise close the one row
+ * at the item's length + 60 s while the zone kept playing. Live only, as the web player's zone plays.
+ */
+ZoneRenderer.prototype._zoneSink = function () {
+  var c = this.campaignLog;
+  if (c && typeof c.emit === 'function') return c.emit;
+  return typeof this.onPlayEvent === 'function' ? this.onPlayEvent : null;
+};
+ZoneRenderer.prototype._zoneEmit = function (payload) {
+  var sink = this._zoneSink();
+  if (!sink) return;
+  payload.device_id = this.getDeviceId();
+  try { sink(payload); } catch (e) { /* proof of play is best effort */ }
+};
+ZoneRenderer.prototype._zoneEndPlay = function (zone) {
+  if (!zone) return;
+  if (this.playLoopTimers && this.playLoopTimers[zone.id]) { clearTimeout(this.playLoopTimers[zone.id]); this.playLoopTimers[zone.id] = null; }
+  var open = zone.openPlay;
+  if (!open) return;
+  zone.openPlay = null;
+  this._zoneEmit({ event: 'play_end', content_id: open.content_id, widget_id: open.widget_id, zone_id: open.zone_id, completed: true });
+};
+ZoneRenderer.prototype._zoneLogShow = function (zone, a, multi) {
+  this._zoneEndPlay(zone);
+  if (this.onItemShow || !this._zoneSink() || !a || a.log_play === 0 || stIsHold(a)) return;
+  if (this.zones.indexOf(zone) === -1) return;   // a late callback of a zone clear() took down
+  var open = { content_id: a.content_id || null, widget_id: a.widget_id || null, zone_id: zone.id };
+  var start = {
+    event: 'play_start', content_id: open.content_id, widget_id: open.widget_id, zone_id: zone.id,
+    content_name: stPlayName(a), duration_sec: a.duration_sec || null
+  };
+  if (this.campaignLog && this.campaignLog.layoutId) start.layout_id = this.campaignLog.layoutId;
+  this._zoneEmit(start);
+  zone.openPlay = open;
+  if (multi) return;
+  var self = this;
+  if (!this.playLoopTimers) this.playLoopTimers = {};
+  this.playLoopTimers[zone.id] = setTimeout(function () {
+    if (zone.openPlay === open) self._zoneLogShow(zone, a, false);
+  }, Math.max(1, Number(a.duration_sec) || 10) * 1000);
+};
+
 ZoneRenderer.prototype.showItem = function (zone, list, index) {
   if (this.timers[zone.id]) { clearTimeout(this.timers[zone.id]); this.timers[zone.id] = null; }
+  this._stopStallWatch(zone.id);
   // #649: the zone's bundle may no longer ask to be skipped; an item that left by anything but its
   // own skip closes the zone's skip pass (one guard per zone, so a skip moves only its zone).
   if (zone.bundleReg) { stRevokeBundleFrame(zone.bundleReg); zone.bundleReg = null; }
@@ -2228,6 +2681,7 @@ ZoneRenderer.prototype.showItem = function (zone, list, index) {
   // Scheduled zones cycle even with one active item so windows re-evaluate.
   var multi = list.length > 1 || list.some(function (x) { return (x.schedules && x.schedules.length) || x.play_from || x.play_until; });
   var advance = function () { self.showItem(zone, list, activeIdx + 1); };
+  this._zoneLogShow(zone, a, multi);
 
   // A HOLD: nothing new in this zone for its duration. FREEZE pauses the zone's media where it is
   // and keeps it on screen (its 'ended' can no longer advance the zone); BLANK clears the zone to
@@ -2325,6 +2779,8 @@ ZoneRenderer.prototype.showItem = function (zone, list, index) {
       if (multi) {
         var secs = a.content_duration || a.duration_sec || this.DEFAULT_DURATION;
         this.scheduleAdvance(zone, (secs + 5) * 1000, advance); // safety net if 'ended' never fires
+        // QA devices-p5-3: offline, a clip with no progress is skipped like one that errors.
+        this._armZoneVideoStallGuard(zone, v, a, function () { self.scheduleAdvance(zone, 2000, advance); });
       }
     } else if (mime.indexOf('image/') === 0) {
       var img = document.createElement('img');
@@ -2460,7 +2916,18 @@ WallController.prototype.styleStage = function (config) {
 
 // #group-sync: the sync id is wall_id (WALL) or group_id (GROUP mode).
 WallController.prototype.syncId = function (c) { return c && (c.mode === 'group' ? c.group_id : c.wall_id); };
+// QA tv2-4: tell the player whether this panel crops its video through AVPlay (js/wall-video-crop.js).
+WallController.prototype.updateVideoCrop = function (config) {
+  var C = typeof window !== 'undefined' ? window.StWallVideoCrop : null;
+  var crop = null;
+  try {
+    var ver = ''; try { ver = tizen.systeminfo.getCapability('http://tizen.org/feature/platform.version'); } catch (e) { ver = ''; }
+    if (C && C.applies(config, { platformVersion: ver, avplay: window.webapis && webapis.avplay, zones: this.zonesActive, orientation: this.player.orientation })) crop = C.crop(config);
+  } catch (e) { crop = null; }
+  this.player.wallCrop = crop;
+};
 WallController.prototype.clearStageStyle = function () {
+  this.player.wallCrop = null;
   this.stage.classList.remove('wall-mode');
   var st = this.stage.style;
   st.position = ''; st.left = ''; st.top = ''; st.width = ''; st.height = '';
@@ -2478,7 +2945,7 @@ WallController.prototype.apply = function (config, opts) {
 
   // WALL: map this screen's slice (transform). GROUP: full-screen — clear any wall styling; the
   // normal render path honors per-item mute (no forced follower mute).
-  if (isGroup) this.clearStageStyle(); else this.styleStage(config);
+  if (isGroup) this.clearStageStyle(); else { this.styleStage(config); this.updateVideoCrop(config); }
   this.player.setWallFollower(!config.is_leader);
   // Entering sync mode or flipping role: force a fresh render so leader/follower
   // semantics take effect (otherwise an unchanged signature de-dupes the load).

@@ -67,6 +67,15 @@ function releasePlaylist(db, playlistId, reqOrIo, { actor, source = 'dashboard' 
 function releaseSlideDeck(db, deckId, req, { actor } = {}) {
   const deck = db.prepare('SELECT * FROM slide_decks WHERE id = ?').get(deckId);
   if (!deck) { const e = new Error('Deck not found'); e.status = 404; throw e; }
+  /*
+   * #714: publishing a deck rewrites its playlist's items. When an admin has locked that playlist,
+   * only an admin of its workspace may do it, as in the playlist editor. Covers the deck's own
+   * publish and the approvals queue, which both come through here.
+   */
+  if (req && req.user && deck.playlist_id) {
+    const pls = require('../routes/playlists');
+    if (pls.adminLockedFor(req, deck.playlist_id)) throw new policy.ReleaseError(pls.ADMIN_LOCK_ERROR, 'PLAYLIST_ADMIN_LOCKED', 403);
+  }
   const gate = policy.assertReleasable(db, { workspaceId: deck.workspace_id, type: 'slide_deck', id: deckId });
   const { publishDeckNow } = require('../routes/slide-decks');
   const out = publishDeckNow(deck, req, { gateForPlaylist: gate });
@@ -85,7 +94,7 @@ function releaseWidgetDraft(db, widgetId, req, { actor } = {}) {
   const gate = policy.assertReleasable(db, { workspaceId: w.workspace_id, type: 'widget', id: widgetId });
   db.transaction(() => {
     db.prepare("UPDATE widgets SET name = ?, config = ?, draft_config = NULL, updated_at = MAX(CAST(strftime('%s','now') AS INTEGER), updated_at + 1) WHERE id = ?")
-      .run(draft.name || w.name, JSON.stringify(draft.config || {}), widgetId);
+      .run(draft.name || w.name, JSON.stringify(require('./widget-config-input').configObject(draft.config) || {}), widgetId);
     policy.afterRelease(db, { type: 'widget', id: widgetId, gate, actor: actor || actorOf(req), summary: 'Published' });
   })();
   pushDevices(req, require('./devices-playing').devicesPlayingWidget(widgetId));

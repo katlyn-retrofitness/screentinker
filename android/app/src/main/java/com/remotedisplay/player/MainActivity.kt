@@ -37,6 +37,7 @@ import com.remotedisplay.player.player.TransitionGeometry
 import com.remotedisplay.player.player.TransitionGlsl
 import com.remotedisplay.player.player.PlaylistController
 import com.remotedisplay.player.player.PlaylistItem
+import com.remotedisplay.player.player.PlayName
 import com.remotedisplay.player.player.PipOverlay
 import com.remotedisplay.player.player.SlideAudioPlayer
 import com.remotedisplay.player.player.SuspendGate
@@ -115,6 +116,8 @@ class MainActivity : AppCompatActivity() {
     private var slideAudioPlayer: SlideAudioPlayer? = null
     private lateinit var updateChecker: UpdateChecker
     private var zoneManager: ZoneManager? = null
+    // Whether the zones on the stage record proof of play (a classic layout, a campaign layout step).
+    private var zoneLogging = false
     // 3.0 campaigns: whole layouts switching with full-screen items (player/CampaignPlayer.kt).
     private var campaignPlayer: CampaignPlayer? = null
     // Wall zones: a video wall's own layout, each zone paced by the shared clock (WallZoneRenderer).
@@ -392,17 +395,38 @@ class MainActivity : AppCompatActivity() {
         }
         // The queue chime in a zone obeys the same screen-wide silence as everything else.
         zoneManager?.mayBeHeard = { !::mediaPlayer.isInitialized || mediaPlayer.mayBeHeard() }
+        // Proof of play per zone (QA devices-p6-1). A play_end is always sent (it closes a row opened
+        // before a suspension); a start only while plays may be logged.
+        zoneManager?.onZonePlay = { event, p, completed ->
+            wsService?.sendZonePlay(event, p.zoneId, p.id, p.name, p.durationSec, p.layoutId, completed)
+        }
+        zoneManager?.playLog?.enabled = { zoneLogging && suspendGate.mayLogPlayStart() }
         campaignPlayer = CampaignPlayer(
             stage = rootView,
             zones = { zoneManager },
             render = { step -> renderCampaignStep(step) },
             // Proof of play: the layout itself, and a full-screen step's item, like any played item.
-            onLayoutStart = { l -> if (suspendGate.mayLogPlayStart() && l.gate.optInt("log_play", 1) != 0) wsService?.sendLayoutStart(l.layoutId, l.layoutName, (l.durationMs / 1000).toInt()) },
+            onLayoutStart = { l ->
+                suspendGate.mayLogPlayStart() && l.gate.optInt("log_play", 1) != 0 &&
+                    wsService?.sendLayoutStart(l.layoutId, l.layoutName, (l.durationMs / 1000).toInt()) == true
+            },
             onItemStart = { s ->
-                val cid = if (!s.item.isNull("widget_id") && s.item.optString("widget_id", "").isNotEmpty()) s.item.optString("widget_id") else s.item.optString("content_id", "")
-                if (suspendGate.mayLogPlayStart() && s.item.optInt("log_play", 1) != 0) wsService?.sendPlayStart(cid, s.item.optString("filename", s.item.optString("widget_name", "")), (s.durationMs / 1000).toInt())
+                val ws = wsService
+                if (ws != null && suspendGate.mayLogPlayStart() && s.item.optInt("log_play", 1) != 0) {
+                    ws.sendPlayStart(campaignItemId(s), PlayName.of(s.item), (s.durationMs / 1000).toInt())
+                    true
+                } else false
             },
             onNothingAllowed = { zoneManager?.cleanup(); showStatus("Nothing scheduled right now") },
+            // QA pass 7 devices-p7-1: every campaign row is ENDED when its step leaves the screen (the
+            // next step, the idle screen, stop), as the web player's campaign does. A play_end is
+            // always sent, like the zones' (it closes a row opened before a suspension).
+            onStepEnd = { s ->
+                when (s) {
+                    is CampaignStep.Layout -> wsService?.sendLayoutEnd(s.layoutId)
+                    is CampaignStep.Item -> wsService?.sendPlayEnd(campaignItemId(s), PlayName.of(s.item), true)
+                }
+            },
         )
         // Wall zones draw into the wall-transformed rootView, just above the static fullscreen views
         // (and below the status overlay and anything layered on later).
@@ -437,13 +461,15 @@ class MainActivity : AppCompatActivity() {
             onPlayLog = { event, item, completed ->
                 val cid = item.contentId.ifEmpty { item.widgetId ?: "" }
                 // No proof-of-play while suspended (a play_end may still close a row opened before).
-                if (event == "play_start") { if (suspendGate.mayLogPlayStart()) wsService?.sendPlayStart(cid, item.filename, item.durationSec) }
-                else wsService?.sendPlayEnd(cid, item.filename, completed)
+                // playName, not filename: a widget's filename is null (QA devices-p6-4, see PlayName).
+                if (event == "play_start") { if (suspendGate.mayLogPlayStart()) wsService?.sendPlayStart(cid, item.playName, item.durationSec) }
+                else wsService?.sendPlayEnd(cid, item.playName, completed)
             },
             // #234: carry the playback position across Activity rebuilds. Without this a relaunch
             // restarts the playlist at item 1, so anything after it never gets a turn.
-            loadResume = { config.resumeIndex.takeIf { it >= 0 }?.let { it to config.resumeAt } },
-            saveResume = { index, atMs -> config.resumeIndex = index; config.resumeAt = atMs }
+            // QA pass 8 devices-p8-2: with the list's signature, so only the same list resumes.
+            loadResume = { config.resumeIndex.takeIf { it >= 0 }?.let { Triple(it, config.resumeAt, config.resumeSig) } },
+            saveResume = { index, atMs, sig -> config.resumeIndex = index; config.resumeAt = atMs; config.resumeSig = sig }
         )
         // #473: interactive web pages mount inside rootLayout, so orientation transforms apply.
         kiosk = com.remotedisplay.player.kiosk.KioskSession(
@@ -803,6 +829,8 @@ class MainActivity : AppCompatActivity() {
         // #139 Phase 2 (Option B): announce OTA status transitions (clear / enter-backoff) so the
         // dashboard badge clears/lights up promptly without waiting for a reconnect.
         updateChecker.otaStatusReporter = { wsService?.sendOtaStatus() }
+        // #1167: an update that cannot install (signed by another key) shows on the device page.
+        updateChecker.otaFailureReporter = { code, version -> wsService?.sendOtaFailure(code, version) }
         updateChecker.startPeriodicCheck()
 
         // Periodic connection-failure check so the "Stuck connecting?" banner appears
@@ -2471,6 +2499,8 @@ class MainActivity : AppCompatActivity() {
         val c = if (p.isNull("background_color")) null
             else com.remotedisplay.player.player.WallZones.parseCssColor(p.optString("background_color", ""))
         rootView.setBackgroundColor(c ?: android.graphics.Color.BLACK)
+        // The switch cover fills its empty area with the same colour (#904).
+        if (::mediaPlayer.isInitialized) mediaPlayer.stageBackgroundColor = c ?: android.graphics.Color.BLACK
     }
 
     private fun zoneAssignmentSig(assignments: org.json.JSONArray): String =
@@ -2494,6 +2524,10 @@ class MainActivity : AppCompatActivity() {
      * layout. The single-item engine stays stopped while a campaign runs, and the zone signatures are
      * cleared so the normal path rebuilds from scratch if the campaign ends.
      */
+    /** A full-screen campaign step's play id: the widget id for a widget, else the content id. */
+    private fun campaignItemId(s: CampaignStep.Item): String =
+        if (!s.item.isNull("widget_id") && s.item.optString("widget_id", "").isNotEmpty()) s.item.optString("widget_id") else s.item.optString("content_id", "")
+
     private fun renderCampaignStep(step: CampaignStep) {
         if (!suspendGate.mayPlay()) { campaignPlayer?.stop(); return }
         hideStatus()
@@ -2507,11 +2541,16 @@ class MainActivity : AppCompatActivity() {
         val zm = zoneManager ?: return
         when (step) {
             is CampaignStep.Layout -> {
+                // Each zone records its own plays, tagged with the layout (as the web player's campaign zones do).
+                zoneLogging = true
+                zm.playLog.layoutId = step.layoutId
                 zm.setupZones(step.zones, step.layoutId)
                 zm.renderAssignments(step.assignments(), config.serverUrl, contentCache, config.deviceId)
             }
             is CampaignStep.Item -> {
+                // CampaignPlayer.onItemStart records a full-screen step; its one-zone stage must not too.
                 zm.setupZones(Campaign.fullScreenZones(), Campaign.FULL_ZONE_ID)
+                zoneLogging = false
                 val a = JSONObject(step.item.toString()).put("zone_id", Campaign.FULL_ZONE_ID)
                 zm.renderAssignments(org.json.JSONArray().put(a), config.serverUrl, contentCache, config.deviceId)
             }
@@ -2530,6 +2569,8 @@ class MainActivity : AppCompatActivity() {
         playerView.visibility = View.GONE
         nativePlayerView.visibility = View.GONE
         imageView.visibility = View.GONE
+        zoneLogging = true
+        zoneManager?.playLog?.layoutId = null
         zoneManager?.setupZones(layoutZones, layoutId)
         zoneManager?.renderAssignments(assignments, config.serverUrl, contentCache, config.deviceId)
         zoneManager?.lastAssignmentSig = zoneAssignmentSig(assignments)

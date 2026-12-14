@@ -65,11 +65,13 @@ import * as pluginPage from './views/plugin-page.js';   // #945 a plugin's dashb
 import { syncPluginNav, pluginPagesEnabled } from './components/plugin-nav.js';
 import { applyBranding } from './branding.js';
 import { t, tn } from './i18n.js';
+import { openLanguageDialog, languageButtonHtml } from './components/language-menu.js';
 import { isPlatformAdmin, showOrgOverview } from './utils.js';
 import { initNavGroups } from './components/nav-groups.js';
 import { applyUiMode, isSimpleMode, setUiMode } from './components/ui-mode.js';
-import { hiddenPageForHash, syncHiddenNav, mixerAvailable } from './lib/hidden-pages.js';
+import { hiddenPageForHash, hiddenPageForAddress, syncHiddenNav, mixerAvailable, homeHashFor } from './lib/hidden-pages.js';
 import * as simpleHome from './views/simple-home.js';
+import { syncReadonlyBanner, installReadonlyToast } from './components/readonly-banner.js';
 import { installPlanNudges, updateTrialBanner } from './components/plan-nudges.js';
 import { maybeShowFeedbackPrompt, openFeedback } from './components/feedback-prompt.js';
 import { renderWorkspaceSwitcher, selectedRemoteOrg, clearRemoteOrg } from './components/workspace-switcher.js';
@@ -128,10 +130,12 @@ function renderRemoteOrgBanner() {
 import { showToast } from './components/toast.js';
 import { api, meshCapability, setErrorTranslator } from './api.js';
 import { esc } from './utils.js';
+import { closeTransientOverlays } from './components/transient-overlay.js';
 import { emailChangeToast } from './components/email-change.js';
 
 // Head office (corporate) refusals arrive with a code; show them in the viewer's language.
 setErrorTranslator(t);
+installReadonlyToast();
 
 const app = document.getElementById('app');
 const sidebar = document.querySelector('.sidebar');
@@ -413,7 +417,16 @@ async function refreshCurrentUser() {
     // #1069: and a hidden page opened from a cached account that did not know it was hidden yet.
     // That includes the Broadcast home: #/ IS the mixer desk there, and hiddenPageForHash('#/') is
     // null, so a desk still showing once /me says the mixer is gone is sent to the normal home.
-    else if (hiddenPageForHash(fresh, hash) || (currentView === mixer && !mixerAvailable(fresh))) route();
+    // Member groups: the page that was already starting may still be loading its data, and a late
+    // render of it would land on top of the redirect. Start clean on the person's home instead; the
+    // account is cached now, so the first route() after the reload already knows the page is hidden.
+    else if (hiddenPageForAddress(fresh, hash, { simple: isSimpleMode() })) {
+      history.replaceState(null, '', window.location.pathname + homeHashFor(fresh, { simple: isSimpleMode() }));
+      window.location.reload();
+    }
+    else if (currentView === mixer && !mixerAvailable(fresh)) route();
+    // #1153: and a view-only rule that changed since the cached account (or arrived with it).
+    else if (!hash.startsWith('#/login')) syncReadonlyBanner(fresh, hash, { simple: isSimpleMode() });
   } catch {}
 }
 
@@ -525,8 +538,12 @@ function enableHelpTips() {
 function route() {
   // Cleanup previous view
   if (currentView && currentView.cleanup) currentView.cleanup();
+  // A dialog left open by the previous page (Back, a hash link) must not cover the next one.
+  closeTransientOverlays();
 
   let hash = window.location.hash || '#/';
+  // #1153: the view-only banner belongs to one page; the branches below that show a page put it back.
+  syncReadonlyBanner(null, hash);
   // The admin page became the Platform area (#/platform/<section>). Old links, bookmarks and the
   // SSO-removal notification emails say #/admin: send them to the overview without a history entry.
   if (hash === '#/admin' || hash === '#/platform' || hash === '#/platform/') {
@@ -694,14 +711,17 @@ function route() {
 
   // Onboarding for new users
   // 3.0: #/add-screen is the same guide, for every later screen (Simple view's Add screen).
-  if ((hash === '#/onboarding' || hash === '#/add-screen') && isAuthenticated()) {
+  // QA pass 7 verify7-4: #/add-screen?replaces=<id> is "Pair a player" on a waiting imported screen.
+  const guideHash = hash.split('?')[0];
+  if ((hash === '#/onboarding' || guideHash === '#/add-screen') && isAuthenticated()) {
     // A view-only member cannot add a screen; Simple view does not offer it, so a stray link goes home.
-    if (hash === '#/add-screen' && !simpleHome.simpleCanChange(getCurrentUser())) { window.location.hash = '#/'; return; }
+    if (guideHash === '#/add-screen' && !simpleHome.simpleCanChange(getCurrentUser())) { window.location.hash = '#/'; return; }
     simpleHome.removeBackBar();
     sidebar.style.display = 'none';
     if (mainWrapper) mainWrapper.style.marginLeft = '0';
     currentView = onboarding;
-    onboarding.render(app, { mode: hash === '#/add-screen' ? 'add' : 'first' });
+    const replaces = guideHash === '#/add-screen' ? (new URLSearchParams(hash.split('?')[1] || '').get('replaces') || null) : null;
+    onboarding.render(app, { mode: guideHash === '#/add-screen' ? 'add' : 'first', replaces });
     return;
   }
 
@@ -723,6 +743,12 @@ function route() {
    * routes; every other page — a bookmark, a link from Help — opens with the full shell as before.
    */
   if (isSimpleMode() && simpleHome.isSimpleRoute(hash)) {
+    // Member groups: a Simple task counts as the page that owns its work (lib/hidden-pages.js
+    // simpleTaskPage). A hidden one opens the Simple home; the home itself is never hidden.
+    if (hiddenPageForAddress(getCurrentUser(), hash, { simple: true })) {
+      history.replaceState(null, '', window.location.pathname + '#/');
+      hash = '#/';
+    }
     document.documentElement.classList.remove('nav-pending');
     sidebar.style.display = 'none';
     if (mainWrapper) mainWrapper.style.marginLeft = '0';
@@ -730,6 +756,7 @@ function route() {
     if (smb) smb.style.display = 'none';
     updateSidebarUser(); // banners (trial, billing, verify) and the view switch stay in step
     currentView = simpleHome;
+    syncReadonlyBanner(getCurrentUser(), hash, { simple: true });
     simpleHome.render(app, hash);
     return;
   }
@@ -757,9 +784,16 @@ function route() {
   // too: it opens the home page, like #/mixer off a self-hosted instance. replaceState, as for
   // #/billing below, so the back button does not loop into the guard.
   if (hiddenPageForHash(getCurrentUser(), hash)) {
-    history.replaceState(null, '', window.location.pathname + '#/');
-    hash = '#/';
+    // A member group can hide the Screens home itself: then home is the first page they can see.
+    // In Simple view home is always the Simple home, which draws itself without the hidden parts.
+    const simple = isSimpleMode();
+    const home = homeHashFor(getCurrentUser(), { simple });
+    history.replaceState(null, '', window.location.pathname + home);
+    if (simple) return route();
+    hash = home;
   }
+  // #1153: a page this person's member group made view only says so above the page.
+  syncReadonlyBanner(getCurrentUser(), hash, { simple: isSimpleMode() });
 
   const navLinks = document.querySelectorAll('.nav-link');
   navLinks.forEach(link => {
@@ -1186,6 +1220,7 @@ function updateSidebarUser() {
       <div style="font-size:12px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(user.name || user.email || '')}</div>
       <div style="font-size:10px;color:var(--text-muted)">${esc(sidebarRoleLabel(user))}</div>
     </div>
+    ${languageButtonHtml('langMenuBtn')}
     <button id="logoutBtn" class="btn-icon" title="${t('auth.sign_out')}" style="flex-shrink:0">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
         <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
@@ -1195,6 +1230,7 @@ function updateSidebarUser() {
     </button>
   `;
 
+  document.getElementById('langMenuBtn')?.addEventListener('click', () => openLanguageDialog());
   document.getElementById('logoutBtn')?.addEventListener('click', () => {
     localStorage.removeItem('token');
     localStorage.removeItem('user');
@@ -1436,7 +1472,19 @@ export function updateVersionIndicator({ version, latest_version, update_availab
   const label = document.getElementById('versionLabel');
   const badge = document.getElementById('versionBadge');
   if (label) label.textContent = version ? 'v' + version : '-';
-  if (badge) badge.hidden = !update_available;
+  if (badge) {
+    badge.hidden = !update_available;
+    // #1168: for a platform admin the badge opens the System page, where the update details and
+    // the Update button are. Anyone else cannot open that page, so for them it stays a label
+    // (an <a> without href is not a link).
+    if (update_available && isPlatformAdmin(getCurrentUser())) {
+      badge.setAttribute('href', '#/platform/system');
+      badge.title = t('nav.update_badge_title', { version: latest_version || '' });
+    } else {
+      badge.removeAttribute('href');
+      badge.removeAttribute('title');
+    }
+  }
 }
 
 // Show loading state while first poll resolves
@@ -1496,7 +1544,8 @@ if (isAuthenticated()) {
         if (toast && !toast.querySelector('.session-warn')) {
           const warn = document.createElement('div');
           warn.className = 'toast info session-warn';
-          warn.innerHTML = `<span>${esc(tn('app.session_expires', minutesLeft))} <a href="#/login" style="color:var(--accent);text-decoration:underline" onclick="localStorage.removeItem('token');localStorage.removeItem('user')">${esc(t('app.relogin'))}</a></span>`;
+          warn.innerHTML = `<span>${esc(tn('app.session_expires', minutesLeft))} <a href="#/login" style="color:var(--accent);text-decoration:underline">${esc(t('app.relogin'))}</a></span>`;
+          warn.querySelector('a').addEventListener('click', () => { localStorage.removeItem('token'); localStorage.removeItem('user'); });
           toast.appendChild(warn);
           setTimeout(() => warn.remove(), 10000);
         }

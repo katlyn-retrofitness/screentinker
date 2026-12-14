@@ -12,11 +12,13 @@ import { api } from '../api.js';
 import { t, tn } from '../i18n.js';
 import { showToast } from '../components/toast.js';
 import { openModal } from '../components/corporate-ui.js';
+import { confirmDialog } from '../components/library/dialog.js';
 import { openInviteMemberModal, openInviteLinkModal } from '../components/workspace-members-invite-modal.js';
 import { openAddUserModal, addUserSuccessMessage } from '../components/workspace-members-add-user-modal.js';
 import { renderApprovalSettings } from '../components/approval-settings.js';
 import { renderLiveVideoSettings } from '../components/live-video-settings.js';
 import { renderScreenShareSettings } from '../components/screen-share.js';   // 3.0 screen share
+import { renderMemberGroups } from '../components/member-groups.js';   // member groups that hide pages
 
 export async function render(container, workspaceId) {
   container.innerHTML = `
@@ -34,7 +36,7 @@ export async function render(container, workspaceId) {
   // Fetch members, invites, and /me (for can_admin) in parallel. /me is the
   // source of truth for can_admin in THIS workspace - the same field the
   // switcher uses to gate the members icon.
-  let members, meWorkspace;
+  let members, meWorkspace, activeWorkspaceId = null;
   try {
     const [m, me] = await Promise.all([
       api.getWorkspaceMembers(workspaceId),
@@ -42,6 +44,7 @@ export async function render(container, workspaceId) {
     ]);
     members = m;
     meWorkspace = (me?.accessible_workspaces || []).find(w => w.id === workspaceId) || null;
+    activeWorkspaceId = me?.current_workspace_id || null;
   } catch (err) {
     const msg = err.message || '';
     if (/Workspace access required|Workspace not found/.test(msg)) {
@@ -74,10 +77,17 @@ export async function render(container, workspaceId) {
   // link); Add User (#10) provisions an account directly with an admin-set
   // password (for instances with no outbound email). They coexist.
   if (canAdmin) {
+    // QA pass 3 (journey-f15): one line each, so the two buttons side by side are not a guess.
     headerActions.innerHTML = `
-      <div style="display:flex;gap:8px">
-        <button class="btn btn-secondary" id="addUserBtn">${t('members.button.add_user')}</button>
-        <button class="btn btn-primary" id="inviteMemberBtn">${t('members.button.invite')}</button>
+      <div style="display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap">
+        <div style="display:flex;flex-direction:column;gap:4px;max-width:220px">
+          <button class="btn btn-secondary" id="addUserBtn" aria-describedby="addUserHint" title="${esc(t('members.hint.add_user'))}">${t('members.button.add_user')}</button>
+          <span id="addUserHint" style="font-size:11px;color:var(--text-muted);line-height:1.3">${esc(t('members.hint.add_user'))}</span>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:4px;max-width:220px">
+          <button class="btn btn-primary" id="inviteMemberBtn" aria-describedby="inviteMemberHint" title="${esc(t('members.hint.invite'))}">${t('members.button.invite')}</button>
+          <span id="inviteMemberHint" style="font-size:11px;color:var(--text-muted);line-height:1.3">${esc(t('members.hint.invite'))}</span>
+        </div>
       </div>
     `;
     headerActions.querySelector('#inviteMemberBtn')?.addEventListener('click', () => {
@@ -124,12 +134,15 @@ export async function render(container, workspaceId) {
       emptyKey: 'members.empty.invites',
       rows: invites.map(inv => renderInviteRow(inv, { canAdmin })).join(''),
     }) : ''}
+    <div id="memberGroupsCard"></div>
     <div id="approvalSettingsCard"></div>
     <div id="liveVideoSettingsCard"></div>
     <div id="screenShareSettingsCard"></div>
   `;
 
   if (canAdmin) attachMutationHandlers(container, workspaceId);
+  // Member groups act on the ACTIVE workspace (routes/member-groups.js), so the card is shown only on it.
+  if (canAdmin && workspaceId === activeWorkspaceId) renderMemberGroups(content.querySelector('#memberGroupsCard'));
   if (canAdmin) renderApprovalSettings(content.querySelector('#approvalSettingsCard'));
   if (canAdmin) renderLiveVideoSettings(content.querySelector('#liveVideoSettingsCard'), { workspaceId, workspace: meWorkspace });
   if (canAdmin) renderScreenShareSettings(content.querySelector('#screenShareSettingsCard'), { workspaceId });
@@ -251,7 +264,7 @@ function attachMutationHandlers(container, workspaceId) {
     btn.addEventListener('click', async () => {
       const userId = btn.dataset.removeMember;
       const name = btn.dataset.memberName;
-      if (!confirm(t('members.confirm.remove_member', { name }))) return;
+      if (!(await confirmDialog({ message: t('members.confirm.remove_member', { name }), danger: true }))) return;
       try {
         await api.removeWorkspaceMember(workspaceId, userId);
         showToast(t('members.success.member_removed', { name }), 'success');
@@ -267,7 +280,7 @@ function attachMutationHandlers(container, workspaceId) {
     btn.addEventListener('click', async () => {
       const inviteId = btn.dataset.cancelInvite;
       const email = btn.dataset.inviteEmail;
-      if (!confirm(t('members.confirm.cancel_invite', { email }))) return;
+      if (!(await confirmDialog({ message: t('members.confirm.cancel_invite', { email }), danger: true }))) return;
       try {
         await api.cancelWorkspaceInvite(workspaceId, inviteId);
         showToast(t('members.success.invite_cancelled'), 'success');
@@ -394,7 +407,7 @@ async function renderOrgMembers(el, workspaceId) {
       const self = m.user_id === data.viewer_user_id;
       // Demoting an admin takes away every workspace they reach through the organization: say so first.
       if (m.org_role === 'org_admin' && sel.value === 'org_member'
-        && !confirm(self ? t('members.org.confirm_demote_self') : t('members.org.confirm_demote', { name: m.name || m.email }))) {
+        && !(await confirmDialog({ message: self ? t('members.org.confirm_demote_self') : t('members.org.confirm_demote', { name: m.name || m.email }), danger: true }))) {
         sel.value = m.org_role;
         return;
       }
@@ -415,16 +428,23 @@ async function renderOrgMembers(el, workspaceId) {
   el.querySelectorAll('[data-org-remove]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const name = btn.dataset.name;
-      if (!confirm(t('members.org.confirm_remove', { name, org: data.organization.name }))) return;
+      if (!(await confirmDialog({ message: t('members.org.confirm_remove', { name, org: data.organization.name }), danger: true }))) return;
       btn.disabled = true;
+      let out;
       try {
-        await api.removeOrganizationMember(data.organization.id, btn.dataset.orgRemove);
+        out = await api.removeOrganizationMember(data.organization.id, btn.dataset.orgRemove);
       } catch (err) {
         btn.disabled = false;
         showToast(err.message || t('members.org.remove_failed'), 'error');
         return;
       }
       showToast(t('members.org.removed', { name }), 'success');
+      // fresh7-1: their API tokens stopped with their access (tokens follow their creator); say which.
+      const stopped = (out && out.api_tokens_stopped) || [];
+      if (stopped.length) {
+        showToast(t(stopped.length === 1 ? 'members.org.tokens_stopped_one' : 'members.org.tokens_stopped_other',
+          { n: stopped.length, names: stopped.slice(0, 3).map((tk) => `${tk.name} (${tk.workspace})`).join(', ') }), 'warning');
+      }
       reload();
     });
   });
@@ -445,7 +465,10 @@ function orgRoleCell(m, roleLabel, canManage) {
       + (canManage ? `<div class="org-owner-note"><a href="#/settings">${esc(t('members.org.owner_hint'))}</a></div>` : '');
   }
   if (m.role_editable) {
+    // No org role yet (a workspace member invited the ordinary way): an empty first choice says so;
+    // picking a role creates their organization membership.
     return `<select class="member-role-select" data-org-role="${esc(m.user_id)}" aria-label="${esc(t('members.org.role_for', { name: m.name || m.email }))}">
+      ${m.org_role ? '' : `<option value="" selected disabled>${esc(t('members.org.no_org_role'))}</option>`}
       ${ORG_ROLES.map((r) => `<option value="${esc(r)}"${r === m.org_role ? ' selected' : ''}>${esc(t('members.role.' + r))}</option>`).join('')}
     </select>`;
   }

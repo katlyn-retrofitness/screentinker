@@ -41,6 +41,16 @@ function normalizePlayStamp(v) {
 }
 // The merge rules live in lib/play-stamps.js, shared with corporate slot composition.
 const { laterStamp, earlierStamp } = require('../lib/play-stamps');
+const { asText, isParameterShapeError, constraintError } = require('../lib/api-errors');
+
+// The first of these body fields that is present but not an id (a string), as an error message.
+function idFieldError(body, names) {
+  for (const n of names) {
+    const v = body[n];
+    if (v !== undefined && v !== null && typeof v !== 'string') return `${n} must be an id (a string) or null`;
+  }
+  return null;
+}
 
 const FIT_MODES = new Set(['contain', 'cover', 'fill']);
 function normalizeFitMode(v) {
@@ -90,6 +100,75 @@ function normalizeWeight(v) {
   const n = Number(v);
   if (!Number.isFinite(n) || n < 1) return false;
   return Math.min(1000, Math.floor(n));
+}
+/*
+ * The per-item settings an item edit (PUT /:id/items/:itemId) takes, read and validated in ONE place
+ * so the add (POST /:id/items) accepts the same fields with the same rules. The add used to drop
+ * them all and answer 201, so a caller that sent fit_mode or muted with the add believed it was set.
+ *
+ * `target` is the row the settings land on: { mime_type, widget_id, child_playlist_id, play_from,
+ * play_until } (play_from/play_until are its current window, for the order check).
+ * Returns { error } (a 400 message naming the field) or { cols: [[column, value], ...] } for the
+ * fields present in the body only. What differs stays with the callers: the add gives a YouTube
+ * item play_to_end when the body has none (lib/play-to-end.js resolvePlayToEnd), and the edit
+ * patches the live snapshot when muted changes (emitMuteChanged).
+ */
+const ITEM_SETTING_COLUMNS = Object.freeze(['play_from', 'play_until', 'enabled', 'log_play', 'fit_mode', 'play_when',
+  'weight', 'repeat_every_sec', 'play_to_end', 'transparent_bg', 'muted']);
+function readItemSettings(body, target) {
+  const has = (k) => Object.prototype.hasOwnProperty.call(body, k);
+  const cols = [];
+  const playFrom = has('play_from') ? normalizePlayStamp(body.play_from) : undefined;
+  const playUntil = has('play_until') ? normalizePlayStamp(body.play_until) : undefined;
+  if (playFrom === false) return { error: 'play_from must be YYYY-MM-DDTHH:MM or empty' };
+  if (playUntil === false) return { error: 'play_until must be YYYY-MM-DDTHH:MM or empty' };
+  if (playFrom !== undefined) cols.push(['play_from', playFrom]);
+  if (playUntil !== undefined) cols.push(['play_until', playUntil]);
+  const nextFrom = playFrom !== undefined ? playFrom : target.play_from;
+  const nextUntil = playUntil !== undefined ? playUntil : target.play_until;
+  if (nextFrom && nextUntil && nextFrom > nextUntil) return { error: 'play_from must be at or before play_until' };
+  if (has('enabled')) cols.push(['enabled', body.enabled ? 1 : 0]);
+  if (has('log_play')) cols.push(['log_play', body.log_play ? 1 : 0]);
+  if (has('fit_mode')) {
+    const fit = normalizeFitMode(body.fit_mode);
+    if (fit === false) return { error: 'fit_mode must be contain, cover, fill, or empty' };
+    cols.push(['fit_mode', fit]);
+  }
+  if (has('play_when')) {
+    const when = parsePlayWhen(body.play_when);
+    if (when === false) return { error: 'play_when must be { slug, path, op, value }, { type:tag }, { type:meta }, { type:weather }, { type:geo }, or empty' };
+    cols.push(['play_when', when ? JSON.stringify(when) : null]);
+  }
+  if (has('weight')) {
+    const w = normalizeWeight(body.weight);
+    if (w === false) return { error: 'weight must be an integer from 1 to 1000' };
+    cols.push(['weight', w]);
+  }
+  // "Play every N seconds" (lib/repeat-every.js). A nested playlist is a block of items, not one
+  // item, so it cannot be woven in on its own.
+  if (has('repeat_every_sec')) {
+    const every = normalizeRepeatEvery(body.repeat_every_sec);
+    if (every === false) return { error: 'repeat_every_sec must be a number of seconds from 10 to 86400, or empty' };
+    if (every && target.child_playlist_id) return { error: 'A nested playlist cannot repeat on its own interval; set it on the items inside it' };
+    cols.push(['repeat_every_sec', every]);
+  }
+  // #624 "Play to end" (lib/play-to-end.js): YouTube only. Turning it off is always allowed; a row
+  // later swapped to other content keeps the column, but the snapshot drops it for non-YouTube.
+  if (has('play_to_end')) {
+    const on = playToEnd.normalizePlayToEnd(body.play_to_end);
+    if (on && !playToEnd.appliesTo(target.mime_type)) return { error: 'play_to_end applies to YouTube items only' };
+    cols.push(['play_to_end', on]);
+  }
+  // #660 "Transparent background": widgets and HTML bundles only, the items with a page of ours.
+  if (has('transparent_bg')) {
+    const on = backgrounds.normalizeTransparentBg(body.transparent_bg);
+    if (on && !backgrounds.transparentApplies({ widget_id: target.widget_id, mime_type: target.mime_type })) {
+      return { error: 'transparent_bg applies to widgets and HTML bundles only' };
+    }
+    cols.push(['transparent_bg', on]);
+  }
+  if (body.muted !== undefined) cols.push(['muted', body.muted ? 1 : 0]);
+  return { cols };
 }
 function attachPlayWhen(it) {
   if (!it.play_when) { delete it.play_when; return; }
@@ -204,13 +283,18 @@ function loadPlaylistAccess(req, res, requireWrite, opts = {}) {
  * PLAYLIST_ADMIN_LOCKED and returns true when the playlist is locked and the caller is not an admin
  * of its workspace.
  */
-function adminLockRefused(req, res, playlistId) {
+const ADMIN_LOCK_ERROR = 'This playlist is admin-only. Ask a workspace admin to make this change.';
+/* Whether the playlist is admin-locked (#714) and this request is not from an admin of its workspace. */
+function adminLockedFor(req, playlistId) {
   if (!playlistId) return false;
   const pl = db.prepare('SELECT workspace_id, admin_locked FROM playlists WHERE id = ?').get(playlistId);
   if (!pl || !pl.admin_locked) return false;
   const ws = pl.workspace_id && db.prepare('SELECT * FROM workspaces WHERE id = ?').get(pl.workspace_id);
-  if (ws && isPlaylistAdmin(resourceAccess(req, ws))) return false;
-  res.status(403).json({ error: 'This playlist is admin-only. Ask a workspace admin to make this change.', code: 'PLAYLIST_ADMIN_LOCKED' });
+  return !(ws && isPlaylistAdmin(resourceAccess(req, ws)));
+}
+function adminLockRefused(req, res, playlistId) {
+  if (!adminLockedFor(req, playlistId)) return false;
+  res.status(403).json({ error: ADMIN_LOCK_ERROR, code: 'PLAYLIST_ADMIN_LOCKED' });
   return true;
 }
 
@@ -417,7 +501,7 @@ function buildSnapshotItemsOuter(playlistId, _depth, _ancestors, opts) {
     // A build of the released state (opts.released, approval on) uses the released layout.
     const releasedLayout = opts.released && schemaProbe.hasColumn(db, 'playlists', 'published_layout_id');
     const row = db.prepare(`SELECT workspace_id, layout_id${releasedLayout ? ', published_layout_id' : ''} FROM playlists WHERE id = ?`).get(playlistId);
-    const layoutId = row && (releasedLayout && require('../lib/release-policy').approvalRequired(db, row.workspace_id) ? row.published_layout_id : row.layout_id);
+    const layoutId = row && (releasedLayout && (opts.released === 'forced' || require('../lib/release-policy').approvalRequired(db, row.workspace_id)) ? row.published_layout_id : row.layout_id);
     if (layoutId) playlistLayout.fillMainZone(items, playlistLayout.loadLayout(db, layoutId));
   }
   return items;
@@ -455,12 +539,20 @@ const RELEASED_ROWS_SQL = `(SELECT NULL AS id, ${['content_id', 'widget_id', 'ch
  * A finished list is re-filtered by the live rule below, so content deleted, deactivated or expired
  * since the release is not resurrected from the copy.
  */
-function releasedSource(own, depth) {
-  if (!require('../lib/release-policy').approvalRequired(db, own.workspace_id)) return null;
+function releasedSource(own, depth, forced = false, draftFromRelease = false) {
+  // forced: publishPlaylist({ fromPublishedStructure }), the playlist's own released rows whatever
+  // the approval setting (an experiment that ended while a draft was open, lib/experiments/resolve.js).
+  // draftFromRelease (QA verify6-1): a NESTED playlist in a system republish (publishPlaylist without
+  // `release`) without approval: one with a pending draft contributes its release, so republishing
+  // a parent (an import, a sibling's publish, the expiry sweep) never puts a child's draft live. One
+  // published, or never released (flattened only through its parent), builds from its rows as before.
+  const approval = forced || require('../lib/release-policy').approvalRequired(db, own.workspace_id);
+  if (!approval && !draftFromRelease) return null;
   const cols = ['status', 'published_snapshot IS NULL AS never', "(published_snapshot IS NOT NULL AND published_snapshot != '[]') AS has_items"];
   for (const c of ['published_structure', 'published_playback_order']) if (schemaProbe.hasColumn(db, 'playlists', c)) cols.push(c);
   const r = db.prepare(`SELECT ${cols.join(', ')} FROM playlists WHERE id = ?`).get(own.id);
   if (!r) return null;
+  if (!approval && (r.status !== 'draft' || r.never)) return null;
   // At the top level a published smart playlist is its own refresh's business: lib/smart-playlist.js
   // decides what may go live for it (additions gated, removals at once). Only a smart playlist with
   // pending rule edits (status draft) is rebuilt from its release there.
@@ -660,7 +752,7 @@ function buildSnapshotItemsInner(playlistId, _depth = 0, _ancestors = null, opts
   const own = db.prepare('SELECT id, workspace_id, smart_rules, playback_order FROM playlists WHERE id = ?').get(playlistId);
   // ⚠️ Nested (or asked for by emptyChildReference): in an approval workspace, the child's release.
   const released = opts.structureOverride ? { structure: opts.structureOverride, playbackOrder: null }
-    : own && !opts.current && (_depth > 0 || opts.released) ? releasedSource(own, _depth) : null;
+    : own && !opts.current && (_depth > 0 || opts.released) ? releasedSource(own, _depth, opts.released === 'forced' && _depth === 0, _depth > 0 && !!opts.nestedReleased) : null;
   if (released && released.items) return released.items;
   if (released && released.unreleased) {
     // Never released: only what is already live above it and came from nested playlists, item by
@@ -750,7 +842,9 @@ function buildSnapshotItemsInner(playlistId, _depth = 0, _ancestors = null, opts
   }
   // 3.0 campaigns (lib/campaign.js): each layout item becomes a marker carrying its zones' items, and
   // the rows those zones play leave the sequence. A playlist without one is untouched.
-  if (campaignRows) resolved = layoutItemsToMarkers(resolved, playlistId, _depth, ancestors);
+  // What a nested build inherits from this one (QA verify6-1: a system republish's children).
+  const childOpts = opts.nestedReleased ? { nestedReleased: true } : {};
+  if (campaignRows) resolved = layoutItemsToMarkers(resolved, playlistId, _depth, ancestors, childOpts);
 
   /*
    * ⚠️ NESTING IS EXPANDED HERE, AND NOWHERE ELSE.
@@ -773,7 +867,7 @@ function buildSnapshotItemsInner(playlistId, _depth = 0, _ancestors = null, opts
    * The `depth` guard below is belt-and-braces against a row written by some other path (an
    * import, a migration, a manual fix-up). It is not the primary defence and must not become it.
    */
-  const flat = expandChildPlaylists(resolved, _depth, [...ancestors, playlistId]);
+  const flat = expandChildPlaylists(resolved, _depth, [...ancestors, playlistId], childOpts);
   // The composable keeps its flags: the weave runs per store, after the splice (lib/corporate/compose.js).
   if (opts.noWeave) return flat;
   /*
@@ -811,7 +905,7 @@ function buildSnapshotItemsInner(playlistId, _depth = 0, _ancestors = null, opts
  * are the LAYOUT's content and leave the sequence. A layout item whose layout no longer exists is
  * dropped. Every zone item carries its zone's id.
  */
-function layoutItemsToMarkers(rows, playlistId, depth, ancestors) {
+function layoutItemsToMarkers(rows, playlistId, depth, ancestors, childOpts = {}) {
   const camp = require('../lib/campaign');
   const layoutRows = rows.filter((r) => r && r.layout_ref_id);
   const zonesByLayout = new Map();
@@ -829,7 +923,7 @@ function layoutItemsToMarkers(rows, playlistId, depth, ancestors) {
   const path = [...(ancestors || []), playlistId];
   const expandRow = (r, zid) => {
     if (r.child_playlist_id) {
-      return buildSnapshotItems(r.child_playlist_id, depth + 1, path, { poolZone: zid }).filter((x) => !camp.isMarker(x)).map((x) => ({ ...x, zone_id: zid, [LIVE_KEPT]: true }));
+      return buildSnapshotItems(r.child_playlist_id, depth + 1, path, { ...childOpts, poolZone: zid }).filter((x) => !camp.isMarker(x)).map((x) => ({ ...x, zone_id: zid, [LIVE_KEPT]: true }));
     }
     return [{ ...JSON.parse(JSON.stringify(r)), zone_id: zid }];
   };
@@ -850,7 +944,7 @@ function layoutItemsToMarkers(rows, playlistId, depth, ancestors) {
       if (src[zid]) {
         // A zone's playlist decides its own items (released, or kept-only-if-live): an enclosing
         // never-released level passes them through (LIVE_KEPT) instead of re-matching them.
-        list = buildSnapshotItems(src[zid], depth + 1, path, { poolZone: zid }).filter((x) => !camp.isMarker(x)).map((x) => ({ ...x, zone_id: zid, [LIVE_KEPT]: true }));
+        list = buildSnapshotItems(src[zid], depth + 1, path, { ...childOpts, poolZone: zid }).filter((x) => !camp.isMarker(x)).map((x) => ({ ...x, zone_id: zid, [LIVE_KEPT]: true }));
       } else {
         list = [].concat(...(bound.get(zid) || []).map((b) => expandRow(b, zid)));
       }
@@ -868,7 +962,7 @@ function layoutItemsToMarkers(rows, playlistId, depth, ancestors) {
 /** Max nesting depth. 1 = a playlist may contain playlists, but those may not. */
 const MAX_NEST_DEPTH = 1;
 
-function expandChildPlaylists(items, depth, ancestors) {
+function expandChildPlaylists(items, depth, ancestors, childOpts = {}) {
   if (!items.some((i) => i && i.child_playlist_id)) return items;   // common case: no work, no copy
   const out = [];
   for (const it of items) {
@@ -882,7 +976,7 @@ function expandChildPlaylists(items, depth, ancestors) {
     // Recurse through buildSnapshotItems so the child gets the SAME treatment as a top-level
     // playlist: the same is_active/expiry filter, the same per-item schedule blocks. Anything less
     // and a nested item would obey different rules from the identical item played directly.
-    for (const child of buildSnapshotItems(it.child_playlist_id, depth + 1, ancestors)) {
+    for (const child of buildSnapshotItems(it.child_playlist_id, depth + 1, ancestors, childOpts)) {
       const play_from = laterStamp(it.play_from, child.play_from);
       const play_until = earlierStamp(it.play_until, child.play_until);
       const merged = { ...child, zone_id: child.zone_id || it.zone_id };
@@ -1070,7 +1164,13 @@ function systemRepublishMode(playlistId) {
   return row.never ? 'skip' : 'released';
 }
 
-function publishPlaylist(playlistId, reqOrIo, seen = new Set([playlistId]), { release = false } = {}) {
+/*
+ * fromPublishedStructure: republish from published_structure (the rows as last published), not from
+ * the playlist's rows, writing only the flattened output: the same thing a system republish does in
+ * an approval workspace. A draft stays a draft and stays off the screens. Used when the published
+ * rows themselves were corrected (lib/experiments/resolve.js finish, a test that ended during a draft).
+ */
+function publishPlaylist(playlistId, reqOrIo, seen = new Set([playlistId]), { release = false, fromPublishedStructure = false } = {}) {
   /*
    * ⚠️ CORPORATE: the publish permission lives HERE, not only at the route (critique H6). Approvals
    * publish, agency auto-publish, schedules and slide decks all reach this without passing
@@ -1078,7 +1178,7 @@ function publishPlaylist(playlistId, reqOrIo, seen = new Set([playlistId]), { re
    * system republishes (ancestors below, smart refresh, content expiry) run as system.
    */
   corpGuard.assertCanPublish(playlistId);
-  const system = release ? null : systemRepublishMode(playlistId);
+  const system = release ? null : fromPublishedStructure ? 'released' : systemRepublishMode(playlistId);
   if (system === 'skip') return { changed: false, items: 0 };
   const fromRelease = system === 'released';
   /*
@@ -1088,7 +1188,11 @@ function publishPlaylist(playlistId, reqOrIo, seen = new Set([playlistId]), { re
    * exactly what it always was.
    */
   const camp = require('../lib/campaign');
-  const rawItems = buildSnapshotItems(playlistId, 0, null, { keepLayouts: true, released: fromRelease });
+  const releasedOpt = fromRelease ? (fromPublishedStructure ? 'forced' : true) : false;
+  // ⚠️ QA verify6-1: a system republish (not this playlist's own release) flattens each nested
+  // playlist that has a pending draft from its release, at every depth (releasedSource).
+  const nestedReleased = !release;
+  const rawItems = buildSnapshotItems(playlistId, 0, null, { keepLayouts: true, released: releasedOpt, nestedReleased });
   const campaignObj = camp.campaignOf(rawItems);
   const nextCampaign = campaignObj ? JSON.stringify(campaignObj) : null;
   const snapshotItems = campaignObj ? camp.fallbackOf(db, rawItems) : rawItems;
@@ -1102,7 +1206,7 @@ function publishPlaylist(playlistId, reqOrIo, seen = new Set([playlistId]), { re
    */
   const isCorporate = schemaProbe.hasColumn(db, 'playlists', 'corporate')
     && !!(db.prepare('SELECT corporate FROM playlists WHERE id = ?').get(playlistId) || {}).corporate;
-  const composable = isCorporate ? JSON.stringify(buildSnapshotItems(playlistId, 0, null, { keepSlots: true, noWeave: true, released: fromRelease })) : null;
+  const composable = isCorporate ? JSON.stringify(buildSnapshotItems(playlistId, 0, null, { keepSlots: true, noWeave: true, released: releasedOpt, nestedReleased })) : null;
   const corpFanout = require('../lib/corporate/fanout');
   // What the affected mandated screens compose to NOW, before this publish changes it (null when
   // nothing corporate is involved), so only screens whose loop really changes are pushed afterwards.
@@ -1150,7 +1254,7 @@ function publishPlaylist(playlistId, reqOrIo, seen = new Set([playlistId]), { re
   // the nesting audit's exact shape. Only present when set, so every other structure is unchanged.
   const hasSlots = schemaProbe.hasColumn(db, 'playlist_items', 'slot_id');
   const structureRows = db.prepare(`
-    SELECT id, content_id, widget_id, child_playlist_id, zone_id, sort_order, duration_sec, muted, play_from, play_until, enabled, log_play, fit_mode, play_when, weight, repeat_every_sec, play_to_end${hasSlots ? ', slot_id' : ''}${schemaProbe.hasColumn(db, 'playlist_items', 'layout_ref_id') ? ', layout_ref_id' : ''}${schemaProbe.hasColumn(db, 'playlist_items', 'transparent_bg') ? ', transparent_bg' : ''}
+    SELECT id, content_id, widget_id, child_playlist_id, zone_id, sort_order, duration_sec, muted, play_from, play_until, enabled, log_play, fit_mode, play_when, weight, repeat_every_sec, play_to_end${hasSlots ? ', slot_id' : ''}${schemaProbe.hasColumn(db, 'playlist_items', 'layout_ref_id') ? ', layout_ref_id' : ''}${schemaProbe.hasColumn(db, 'playlist_items', 'transparent_bg') ? ', transparent_bg' : ''}${schemaProbe.hasColumn(db, 'playlist_items', 'experiment_id') ? ', experiment_id' : ''}
       FROM playlist_items WHERE playlist_id = ? ORDER BY sort_order ASC
   `).all(playlistId);
   const structSources = camp.sourcesFor(db, structureRows.filter((r) => r.layout_ref_id).map((r) => r.id));
@@ -1159,8 +1263,12 @@ function publishPlaylist(playlistId, reqOrIo, seen = new Set([playlistId]), { re
   // fetch the blocks and is dropped from the stored structure.
   const structure = JSON.stringify(structureRows.map((row) => {
     const blocks = schedulesForItem(row.id);
-    const { id, slot_id, play_to_end, transparent_bg, layout_ref_id, ...rest } = row;
+    const { id, slot_id, play_to_end, transparent_bg, layout_ref_id, experiment_id, ...rest } = row;
     const out = blocks.length ? { ...rest, schedules: blocks } : rest;
+    // A running experiment's rows (lib/experiments/resolve.js), only when set like slot_id: a discard
+    // during the test must give them back their marker, or a time-mode test's rows (no other trace)
+    // stay in the playlist after it ends.
+    if (experiment_id) out.experiment_id = experiment_id;
     // play_to_end (#624) only when set, like slot_id, so every existing structure stays byte-identical.
     if (play_to_end) out.play_to_end = 1;
     if (transparent_bg) out.transparent_bg = 1;   // #660, same rule
@@ -1438,8 +1546,11 @@ router.post('/', (req, res) => {
   if (!ctx.actingAs && ctx.workspaceRole === 'workspace_viewer') {
     return res.status(403).json({ error: 'Read-only access' });
   }
-  const { name, description } = req.body;
-  if (!name || !name.trim()) return res.status(400).json({ error: 'name required' });
+  const name = req.body.name === undefined || req.body.name === null ? '' : asText(req.body.name);
+  if (name === null) return res.status(400).json({ error: 'name must be text', field: 'name' });
+  if (!name.trim()) return res.status(400).json({ error: 'name required' });
+  const description = req.body.description === undefined || req.body.description === null ? '' : asText(req.body.description);
+  if (description === null) return res.status(400).json({ error: 'description must be text', field: 'description' });
   let rules = null;
   if (req.body.smart_rules !== undefined && req.body.smart_rules !== null) {
     rules = smartPlaylist.normalizeRules(req.body.smart_rules);
@@ -1553,12 +1664,17 @@ function addLayoutItem(req, res) {
   if (typeof duration !== 'number' || !Number.isFinite(duration) || duration < 1 || duration > 43200) {
     return res.status(400).json({ error: 'duration_sec must be between 1 and 43200 seconds' });
   }
+  // The per-item settings PUT takes (enabled, play window, conditions...), as on any other add.
+  const settings = readItemSettings(req.body, { mime_type: null, widget_id: null, child_playlist_id: null, play_from: null, play_until: null });
+  if (settings.error) return res.status(400).json({ error: settings.error });
+  const extraCols = settings.cols.filter(([col]) => ITEM_SETTING_COLUMNS.includes(col));
   let id;
   try {
     db.transaction(() => {
       const max = db.prepare('SELECT MAX(CAST(sort_order AS INTEGER)) AS m FROM playlist_items WHERE playlist_id = ?').get(req.params.id);
-      id = db.prepare('INSERT INTO playlist_items (playlist_id, layout_ref_id, sort_order, duration_sec) VALUES (?, ?, ?, ?)')
-        .run(req.params.id, layout_ref_id, (max.m || 0) + 1, Math.floor(duration)).lastInsertRowid;
+      // security-ok(sql-dynamic): the extra column names are filtered to ITEM_SETTING_COLUMNS (a frozen const), values are bound
+      id = db.prepare(`INSERT INTO playlist_items (playlist_id, layout_ref_id, sort_order, duration_sec${extraCols.map(([col]) => `, ${col}`).join('')}) VALUES (?, ?, ?, ?${extraCols.map(() => ', ?').join('')})`)
+        .run(req.params.id, layout_ref_id, (max.m || 0) + 1, Math.floor(duration), ...extraCols.map(([, v]) => v)).lastInsertRowid;
       camp.writeSources(db, { id, playlist_id: req.params.id, layout_ref_id }, req.body.zone_sources === undefined ? {} : req.body.zone_sources, req.playlist.workspace_id, req);
     })();
   } catch (e) {
@@ -1652,10 +1768,15 @@ function editorPlaylistPayload(playlist) {
   let campaignScreens = null;
   if (items.some((it) => it.layout_ref_id)) {
     const caps = require('../lib/player-capabilities');
+    let oneLayout = false;
+    try { oneLayout = !!require('../lib/campaign').singleLayoutStep(JSON.parse(playlist.published_campaign || 'null')); } catch (_) { oneLayout = false; }
     campaignScreens = db.prepare(`SELECT d.* FROM device_resolved_playlist r JOIN devices d ON d.id = r.device_id
                                    WHERE r.playlist_id = ? AND IFNULL(r.source, '') != 'corporate' ORDER BY d.name COLLATE NOCASE LIMIT 500`)
       .all(playlistId)
-      .map((d) => ({ id: d.id, name: d.name, full: !d.wall_id && caps.supports(d, 'layout.campaign') }));
+      .map((d) => ({ id: d.id, name: d.name, full: !d.wall_id && (caps.supports(d, 'layout.campaign')
+        // One layout and nothing else: an older player gets it as a plain layout with every zone
+        // (lib/campaign.js singleLayoutStep), unless the screen has a layout of its own.
+        || (oneLayout && !d.layout_id && caps.supports(d, 'playback.zones'))) }));
   }
   return { ...playlist, ...(campaignScreens ? { campaign_screens: campaignScreens } : {}), items: decorateEditorItems(items), item_count: items.length, display_count: displayCount, paused_count: pausedCount, layout, smart, ...(corporateSlot ? { corporate_slot: corporateSlot } : {}) };
 }
@@ -1751,15 +1872,19 @@ router.get('/:id/preview-payload', requirePlaylistRead, (req, res) => {
 
 // Update playlist
 router.put('/:id', requirePlaylistWrite, (req, res) => {
-  const { name, description } = req.body;
   const updates = [];
   const values = [];
-  if (name !== undefined) {
+  if (req.body.name !== undefined) {
+    const name = req.body.name === null ? '' : asText(req.body.name);
+    if (name === null) return res.status(400).json({ error: 'name must be text', field: 'name' });
     if (!name.trim()) return res.status(400).json({ error: 'name cannot be empty' });
     updates.push('name = ?');
     values.push(name.trim());
   }
-  if (description !== undefined) {
+  if (req.body.description !== undefined) {
+    // null clears the description, as an empty string does.
+    const description = req.body.description === null ? '' : asText(req.body.description);
+    if (description === null) return res.status(400).json({ error: 'description must be text', field: 'description' });
     updates.push('description = ?');
     values.push(description.trim());
   }
@@ -1963,6 +2088,8 @@ router.post('/:id/publish', requirePlaylistWrite, (req, res) => {
   // demands an approval for exactly this state (lib/release-policy.js).
   try {
     require('../lib/releases').releasePlaylist(db, req.params.id, req, { actor: require('../lib/releases').actorOf(req) });
+    // release:playlist is this request's record; Activity lists the publish once (verify5-4).
+    require('../services/activity').namedEventCovers(req);
   } catch (e) {
     if (e && e.name === 'ReleaseError') return res.status(e.status || 409).json({ error: e.message, code: e.code });
     throw e;
@@ -1976,6 +2103,48 @@ router.post('/:id/publish', requirePlaylistWrite, (req, res) => {
 });
 
 // Discard draft — revert playlist_items to match published_snapshot
+/*
+ * A running experiment owns rows in its playlist (playlist_items.experiment_id, ids in
+ * experiments.original: item.id is the slot, row_ids every variant in order). Discard rebuilds every
+ * row from the published structure, which has no ids: the experiment's rows come back with their
+ * marker AND their old ids, so the test still finds its slot when it ends. Keyed by experiment and
+ * the variant's content (two variants of one test never share it). Returns Map(key -> id).
+ */
+function experimentRowIds(playlistId) {
+  const out = new Map();
+  if (!schemaProbe.hasColumn(db, 'playlist_items', 'experiment_id')) return out;
+  let rows = [];
+  try { rows = db.prepare("SELECT id, variants, original FROM experiments WHERE playlist_id = ? AND status = 'running'").all(playlistId); } catch (_) { return out; }
+  for (const e of rows) {
+    let variants = [], original = null;
+    try { variants = JSON.parse(e.variants || '[]'); original = JSON.parse(e.original || 'null'); } catch (_) { continue; }
+    const ids = (original && Array.isArray(original.row_ids)) ? original.row_ids : [];
+    variants.forEach((v, k) => {
+      const ref = (v && v.ref) || {};
+      if (ids[k] != null) out.set(experimentRowKey(e.id, ref), Number(ids[k]));
+    });
+  }
+  return out;
+}
+function experimentRowKey(expId, ref) {
+  return [expId, ref.content_id || '', ref.widget_id || '', ref.child_playlist_id || ''].join('|');
+}
+// Mark the just-inserted row as the experiment's again, under its old id when that id is free.
+function restoreExperimentRow(experimentIds, item, rowId) {
+  const key = experimentRowKey(item.experiment_id, item);
+  const want = experimentIds.get(key);
+  experimentIds.delete(key);
+  if (want != null && want !== Number(rowId) && !db.prepare('SELECT 1 FROM playlist_items WHERE id = ?').get(want)) {
+    db.prepare('UPDATE playlist_items SET id = ? WHERE id = ?').run(want, rowId);
+    rowId = want;
+  }
+  // The experiment may have ended since this structure was published: only a live one keeps rows.
+  if (db.prepare("SELECT 1 FROM experiments WHERE id = ? AND status = 'running'").get(item.experiment_id)) {
+    db.prepare('UPDATE playlist_items SET experiment_id = ? WHERE id = ?').run(item.experiment_id, rowId);
+  }
+  return rowId;
+}
+
 router.post('/:id/discard', requirePlaylistWrite, (req, res) => {
   const playlist = req.playlist;
   if (!playlist.published_snapshot) {
@@ -2005,6 +2174,18 @@ router.post('/:id/discard', requirePlaylistWrite, (req, res) => {
   } catch (e) {
     return res.status(500).json({ error: 'Corrupt published snapshot' });
   }
+  /*
+   * ⚠️ A test that is no longer running must not come back as ordinary items. Its rows in a
+   * structure published during it are replaced by its original slot row (lib/experiments/resolve.js
+   * restoreEndedInStructure). An end with a draft open now corrects the structure itself; this is for
+   * one stored before that. When it changed anything, what screens have is the test, so the restored
+   * rows are published below.
+   */
+  let endedTestRows = false;
+  try {
+    const fixed = require('../lib/experiments/resolve').restoreEndedInStructure(publishedItems);
+    if (fixed.changed) { publishedItems = fixed.rows; endedTestRows = true; }
+  } catch (e) { console.warn(`[playlist] discard: ended-test check failed: ${e && e.message}`); }
 
   const transaction = db.transaction(() => {
     // Clear current draft items
@@ -2019,6 +2200,7 @@ router.post('/:id/discard', requirePlaylistWrite, (req, res) => {
     const insert = db.prepare(`INSERT INTO playlist_items (playlist_id, content_id, widget_id, child_playlist_id, zone_id, sort_order, duration_sec, muted, play_from, play_until, enabled, log_play, fit_mode, play_when, weight, repeat_every_sec, play_to_end${hasSlots ? ', slot_id' : ''}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${hasSlots ? ', ?' : ''})`);
     const insSched = db.prepare('INSERT INTO playlist_item_schedules (id, playlist_item_id, active_days, start_time, end_time, start_date, end_date, sort_order) VALUES (?,?,?,?,?,?,?,?)');
     const restoredSlots = [];
+    const experimentIds = experimentRowIds(req.params.id);
     for (const item of publishedItems) {
       try {
         const r = insert.run(req.params.id, item.content_id || null, item.widget_id || null,
@@ -2026,25 +2208,27 @@ router.post('/:id/discard', requirePlaylistWrite, (req, res) => {
                    item.muted ? 1 : 0, item.play_from || null, item.play_until || null,
                    item.enabled === 0 ? 0 : 1, item.log_play === 0 ? 0 : 1, item.fit_mode || null, item.play_when ? (typeof item.play_when === 'string' ? item.play_when : JSON.stringify(item.play_when)) : null, item.weight || 1,
                    item.repeat_every_sec || null, playToEnd.normalizePlayToEnd(item.play_to_end), ...(hasSlots ? [item.slot_id || null] : []));
+        let rowId = r.lastInsertRowid;
+        if (item.experiment_id) rowId = restoreExperimentRow(experimentIds, item, rowId);
         if (item.slot_id) restoredSlots.push(item.slot_id);
         // #660: a see-through item comes back see-through.
-        if (item.transparent_bg && hasTransparentBg) db.prepare('UPDATE playlist_items SET transparent_bg = 1 WHERE id = ?').run(r.lastInsertRowid);
+        if (item.transparent_bg && hasTransparentBg) db.prepare('UPDATE playlist_items SET transparent_bg = 1 WHERE id = ?').run(rowId);
         // 3.0 campaigns: a layout item comes back with its zone sources. A layout or source playlist
         // deleted since is simply not restored (the FK/the check below), like deleted content.
         if (item.layout_ref_id && db.prepare('SELECT 1 FROM layouts WHERE id = ?').get(item.layout_ref_id)) {
-          db.prepare('UPDATE playlist_items SET layout_ref_id = ? WHERE id = ?').run(item.layout_ref_id, r.lastInsertRowid);
+          db.prepare('UPDATE playlist_items SET layout_ref_id = ? WHERE id = ?').run(item.layout_ref_id, rowId);
           for (const [zid, pid] of Object.entries(item.zone_sources || {})) {
-            try { db.prepare('INSERT INTO playlist_item_zone_sources (item_id, zone_id, playlist_id) VALUES (?, ?, ?)').run(r.lastInsertRowid, zid, pid); } catch (_) { /* zone or playlist gone */ }
+            try { db.prepare('INSERT INTO playlist_item_zone_sources (item_id, zone_id, playlist_id) VALUES (?, ?, ?)').run(rowId, zid, pid); } catch (_) { /* zone or playlist gone */ }
           }
         } else if (item.layout_ref_id) {
-          db.prepare('DELETE FROM playlist_items WHERE id = ?').run(r.lastInsertRowid);
+          db.prepare('DELETE FROM playlist_items WHERE id = ?').run(rowId);
         }
         // Restore per-item schedule blocks (DELETE above cascaded them away). Both the structure and
         // the snapshot carry them in the same {days,start,end,...} shape.
         const blocks = Array.isArray(item.schedules) ? item.schedules : [];
         blocks.forEach((b, i) => {
           if (!b || !Array.isArray(b.days) || !b.days.length || !b.start || !b.end) return;
-          insSched.run(uuidv4(), r.lastInsertRowid, b.days.join(','), b.start, b.end, b.start_date || null, b.end_date || null, i);
+          insSched.run(uuidv4(), rowId, b.days.join(','), b.start, b.end, b.start_date || null, b.end_date || null, i);
         });
       } catch (e) {
         if (e.message.includes('FOREIGN KEY')) {
@@ -2069,11 +2253,26 @@ router.post('/:id/discard', requirePlaylistWrite, (req, res) => {
     }
   });
   transaction();
+  if (endedTestRows) {
+    // The rows are now the published ones minus the ended test, which is what its end would have
+    // published (resolve.js finish, ungated the same way).
+    try { publishPlaylist(req.params.id, req, undefined, { release: true }); } catch (e) { console.warn(`[playlist] discard: republish after an ended test failed: ${e && e.message}`); }
+  }
   require('../lib/revisions').recordCurrent(db, 'playlist', req.params.id, { actor: require('../lib/releases').actorOf(req), summary: 'Draft discarded' });
 
   // Same shape as GET /:id: the editor redraws from it (see editorPlaylistPayload).
   res.json(editorPlaylistPayload(db.prepare('SELECT * FROM playlists WHERE id = ?').get(req.params.id)));
 });
+
+// schedules.wall_id exists only once the wall-schedules migration ran (routes/schedules.js
+// wallSchedulesAvailable); read it only then.
+let _scheduleWallCol = null;
+function scheduleWallCol() {
+  if (_scheduleWallCol === null) {
+    _scheduleWallCol = db.prepare('PRAGMA table_info(schedules)').all().some((c) => c.name === 'wall_id') ? 's.wall_id' : 'NULL';
+  }
+  return _scheduleWallCol;
+}
 
 // Delete playlist
 router.delete('/:id', requirePlaylistWrite, (req, res) => {
@@ -2153,6 +2352,34 @@ router.delete('/:id', requirePlaylistWrite, (req, res) => {
       used_by: zoneUsers.map((u) => ({ target_type: u.target_type, target_id: u.target_id, name: u.name })),
     });
   }
+  /*
+   * And refuse a playlist a schedule plays, naming the schedules. schedules.playlist_id is ON DELETE
+   * SET NULL, so the delete used to succeed and leave a schedule on the calendar that does nothing.
+   */
+  const scheduleUsers = db.prepare(`
+    SELECT s.id, s.title, s.device_id, s.group_id, ${scheduleWallCol()} AS wall_id,
+           COALESCE(d.name, g.name, ${scheduleWallCol() === 's.wall_id' ? 'vw.name' : 'NULL'}) AS target_name
+      FROM schedules s
+      LEFT JOIN devices d ON d.id = s.device_id
+      LEFT JOIN device_groups g ON g.id = s.group_id
+      ${scheduleWallCol() === 's.wall_id' ? 'LEFT JOIN video_walls vw ON vw.id = s.wall_id' : ''}
+     WHERE s.playlist_id = ?
+     ORDER BY s.created_at`).all(req.params.id);
+  if (scheduleUsers.length) {
+    const label = (u) => u.title || u.target_name || 'untitled';
+    const shown = scheduleUsers.slice(0, 3).map((u) => `"${label(u)}"`).join(', ');
+    const more = scheduleUsers.length > 3 ? ` and ${scheduleUsers.length - 3} more` : '';
+    return res.status(409).json({
+      error: `This playlist is played by schedule${scheduleUsers.length > 1 ? 's' : ''} ${shown}${more}. `
+        + 'Delete those schedules, or point them at another playlist, first.',
+      code: 'SCHEDULE_IN_USE',
+      used_by: scheduleUsers.map((u) => ({
+        schedule_id: u.id, title: u.title || '',
+        target_type: u.wall_id ? 'wall' : u.group_id ? 'group' : 'device',
+        target_id: u.wall_id || u.group_id || u.device_id, name: u.target_name || null,
+      })),
+    });
+  }
   if (usedBy.length) {
     const shown = usedBy.slice(0, 3).map((n) => `"${n}"`).join(', ');
     const more = usedBy.length > 3 ? ` and ${usedBy.length - 3} more` : '';
@@ -2219,6 +2446,8 @@ router.get('/:id/items', requirePlaylistRead, (req, res) => {
 // evaluator: { days:[0-6], start:"HH:MM", end:"HH:MM"|"24:00", start_date, end_date }.
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+// An item's dwell: whole seconds, at most a day (the cap repeat_every_sec has too).
+const MAX_ITEM_DURATION_SEC = 86400;
 function validateBlocks(blocks) {
   if (!Array.isArray(blocks)) return 'blocks must be an array';
   for (const b of blocks) {
@@ -2230,9 +2459,17 @@ function validateBlocks(blocks) {
     // rather than showing in the intended window. Reject it. (start > end is a valid OVERNIGHT window
     // and is allowed; use end=24:00 for "until midnight".)
     if (b.start === b.end) return 'start and end must differ (a zero-length window never plays; for an overnight window make end earlier than start)';
-    for (const k of ['start_date', 'end_date']) if (b[k] != null && !DATE_RE.test(b[k])) return `${k} must be YYYY-MM-DD or null`;
+    for (const k of ['start_date', 'end_date']) if (b[k] != null && (!DATE_RE.test(b[k]) || !isCalendarDate(b[k]))) return `${k} must be a real date, YYYY-MM-DD, or null`;
+    // Like the zero-length window: a block that ends before it starts can never match, so the item
+    // would silently never play.
+    if (b.start_date != null && b.end_date != null && b.end_date < b.start_date) return 'end_date must be on or after start_date';
   }
   return null;
+}
+function isCalendarDate(s) {
+  const [y, m, d] = String(s).split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
 }
 function itemInPlaylist(itemId, playlistId) {
   return db.prepare('SELECT id FROM playlist_items WHERE id = ? AND playlist_id = ?').get(itemId, playlistId);
@@ -2285,6 +2522,8 @@ router.post('/:id/items', requirePlaylistWrite, async (req, res) => {
     if (req.body.layout_ref_id !== undefined && req.body.layout_ref_id !== null) return addLayoutItem(req, res);
     const { content_id, widget_id, child_playlist_id, sort_order, zone_id } = req.body;
     let { duration_sec } = req.body;
+    const badId = idFieldError(req.body, ['content_id', 'widget_id', 'child_playlist_id', 'zone_id']);
+    if (badId) return res.status(400).json({ error: badId });
     // A slot placement is made by the corporate slot routes (Stage B), never as an ordinary item.
     if (req.body.slot_id !== undefined && req.body.slot_id !== null) {
       return corpGuard.send(res, corpGuard.err('CORPORATE_SLOT_FIELD'), req);
@@ -2318,9 +2557,10 @@ router.post('/:id/items', requirePlaylistWrite, async (req, res) => {
     }
     // 0 is allowed through here (it is the live "stay until skipped" dwell); resolveItemDuration
     // below coerces a 0 on any NON-live item back to a safe default, so a 0ms advance can never
-    // reach finite media. A negative or non-number is still rejected.
-    if (duration_sec !== undefined && duration_sec !== null && (typeof duration_sec !== 'number' || duration_sec < 0)) {
-      return res.status(400).json({ error: 'duration_sec must be a non-negative integer' });
+    // reach finite media. Whole seconds only, the same rule as PUT and the bulk duration action:
+    // 2.5 used to be accepted here and silently stored as 2.
+    if (duration_sec !== undefined && duration_sec !== null && (!Number.isInteger(duration_sec) || duration_sec < 0 || duration_sec > MAX_ITEM_DURATION_SEC)) {
+      return res.status(400).json({ error: `duration_sec must be a whole number of seconds from 0 to ${MAX_ITEM_DURATION_SEC}` });
     }
 
     let content = null;
@@ -2373,6 +2613,12 @@ router.post('/:id/items', requirePlaylistWrite, async (req, res) => {
         return res.status(403).json({ error: 'Widget is not in this playlist\'s workspace' });
       }
     }
+    // The per-item settings PUT /items/:itemId takes, validated by the same code (readItemSettings)
+    // and written by the INSERT below. play_to_end keeps the add's YouTube default when absent.
+    const settings = readItemSettings(req.body, { mime_type: content && content.mime_type, widget_id: widget_id || null,
+      child_playlist_id: child_playlist_id || null, play_from: null, play_until: null });
+    if (settings.error) return res.status(400).json({ error: settings.error });
+    const extraCols = settings.cols.filter(([col]) => col !== 'play_to_end' && ITEM_SETTING_COLUMNS.includes(col));
 
     // #public-api: optional multi-zone placement. Validate the zone belongs to a
     // template or a layout in this playlist's workspace (the agency portal needs this).
@@ -2398,14 +2644,20 @@ router.post('/:id/items', requirePlaylistWrite, async (req, res) => {
       order = (max.max_order || 0) + 1;
     }
 
-    const result = db.prepare(`
-      INSERT INTO playlist_items (playlist_id, content_id, widget_id, child_playlist_id, zone_id, sort_order, duration_sec, play_to_end)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(req.params.id, content_id || null, widget_id || null, child_playlist_id || null,
-           playlistLayout.zoneForNewItem(db, req.params.id, zone_id || null), order, duration_sec, playToEndValue);
-
-    // Mark as draft (items changed since last publish)
-    markDraft(req.params.id, req, 'Added item');
+    // The settings ride in the same INSERT, so the row is never seen without them. Their column
+    // names come from ITEM_SETTING_COLUMNS, never from the body.
+    const result = db.transaction(() => {
+      // security-ok(sql-dynamic): the extra column names are filtered to ITEM_SETTING_COLUMNS (a frozen const), values are bound
+      const r = db.prepare(`
+        INSERT INTO playlist_items (playlist_id, content_id, widget_id, child_playlist_id, zone_id, sort_order, duration_sec, play_to_end${extraCols.map(([col]) => `, ${col}`).join('')})
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?${extraCols.map(() => ', ?').join('')})
+      `).run(req.params.id, content_id || null, widget_id || null, child_playlist_id || null,
+             playlistLayout.zoneForNewItem(db, req.params.id, zone_id || null), order, duration_sec, playToEndValue,
+             ...extraCols.map(([, v]) => v));
+      // Mark as draft (items changed since last publish)
+      markDraft(req.params.id, req, 'Added item');
+      return r;
+    })();
 
     const item = db.prepare(`
       SELECT pi.*,
@@ -2424,6 +2676,8 @@ router.post('/:id/items', requirePlaylistWrite, async (req, res) => {
   } catch (err) {
     // A backstop refusal is an answer, not a server fault.
     if (corpGuard.send(res, err, req)) return;
+    // A value the database refused is the request's fault: lib/api-errors.js answers it as a 400.
+    if (isParameterShapeError(err) || constraintError(err)) throw err;
     console.error('Failed to add playlist item:', err);
     res.status(500).json({ error: 'Failed to add item' });
   }
@@ -2508,75 +2762,20 @@ router.put('/:id/items/:itemId', requirePlaylistWrite, (req, res) => {
     const liveMime = item.content_id && db.prepare('SELECT mime_type FROM content WHERE id = ?').get(item.content_id);
     const liveItem = !!(liveMime && require('../lib/remote-url').LIVE_MIMES.includes(liveMime.mime_type));
     const minDur = liveItem ? 0 : 1;
-    if (typeof duration_sec !== 'number' || duration_sec < minDur) {
-      return res.status(400).json({ error: liveItem ? 'duration_sec must be 0 or a positive integer' : 'duration_sec must be a positive integer' });
+    // Whole seconds, at most a day: 2.5 was stored as is, and 1e9 kept the item up for ever.
+    if (!Number.isInteger(duration_sec) || duration_sec < minDur || duration_sec > MAX_ITEM_DURATION_SEC) {
+      return res.status(400).json({ error: (liveItem ? 'duration_sec must be 0 or a whole number of seconds' : 'duration_sec must be a whole number of seconds from 1')
+        + ` to ${MAX_ITEM_DURATION_SEC}` });
     }
     updates.push('duration_sec = ?');
     values.push(duration_sec);
   }
-  const playFrom = Object.prototype.hasOwnProperty.call(req.body, 'play_from')
-    ? normalizePlayStamp(req.body.play_from) : undefined;
-  const playUntil = Object.prototype.hasOwnProperty.call(req.body, 'play_until')
-    ? normalizePlayStamp(req.body.play_until) : undefined;
-  if (playFrom === false) return res.status(400).json({ error: 'play_from must be YYYY-MM-DDTHH:MM or empty' });
-  if (playUntil === false) return res.status(400).json({ error: 'play_until must be YYYY-MM-DDTHH:MM or empty' });
-  if (playFrom !== undefined) { updates.push('play_from = ?'); values.push(playFrom); }
-  if (playUntil !== undefined) { updates.push('play_until = ?'); values.push(playUntil); }
-  const nextFrom = playFrom !== undefined ? playFrom : item.play_from;
-  const nextUntil = playUntil !== undefined ? playUntil : item.play_until;
-  if (nextFrom && nextUntil && nextFrom > nextUntil) {
-    return res.status(400).json({ error: 'play_from must be at or before play_until' });
-  }
-  if (Object.prototype.hasOwnProperty.call(req.body, 'enabled')) {
-    updates.push('enabled = ?'); values.push(req.body.enabled ? 1 : 0);
-  }
-  if (Object.prototype.hasOwnProperty.call(req.body, 'log_play')) {
-    updates.push('log_play = ?'); values.push(req.body.log_play ? 1 : 0);
-  }
-  if (Object.prototype.hasOwnProperty.call(req.body, 'fit_mode')) {
-    const fit = normalizeFitMode(req.body.fit_mode);
-    if (fit === false) return res.status(400).json({ error: 'fit_mode must be contain, cover, fill, or empty' });
-    updates.push('fit_mode = ?'); values.push(fit);
-  }
-  if (Object.prototype.hasOwnProperty.call(req.body, 'play_when')) {
-    const when = parsePlayWhen(req.body.play_when);
-    if (when === false) return res.status(400).json({ error: 'play_when must be { slug, path, op, value }, { type:tag }, { type:meta }, { type:weather }, { type:geo }, or empty' });
-    updates.push('play_when = ?'); values.push(when ? JSON.stringify(when) : null);
-  }
-  if (Object.prototype.hasOwnProperty.call(req.body, 'weight')) {
-    const w = normalizeWeight(req.body.weight);
-    if (w === false) return res.status(400).json({ error: 'weight must be an integer from 1 to 1000' });
-    updates.push('weight = ?'); values.push(w);
-  }
-  // "Play every N seconds" (lib/repeat-every.js). A nested playlist is a block of items, not one
-  // item, so it cannot be woven in on its own.
-  if (Object.prototype.hasOwnProperty.call(req.body, 'repeat_every_sec')) {
-    const every = normalizeRepeatEvery(req.body.repeat_every_sec);
-    if (every === false) return res.status(400).json({ error: 'repeat_every_sec must be a number of seconds from 10 to 86400, or empty' });
-    if (every && item.child_playlist_id) return res.status(400).json({ error: 'A nested playlist cannot repeat on its own interval; set it on the items inside it' });
-    updates.push('repeat_every_sec = ?'); values.push(every);
-  }
-  // #624 "Play to end" (lib/play-to-end.js): YouTube only. Turning it off is always allowed; a row
-  // later swapped to other content keeps the column, but the snapshot drops it for non-YouTube.
-  if (has('play_to_end')) {
-    const on = playToEnd.normalizePlayToEnd(req.body.play_to_end);
-    if (on) {
-      const c = item.content_id ? db.prepare('SELECT mime_type FROM content WHERE id = ?').get(item.content_id) : null;
-      if (!c || !playToEnd.appliesTo(c.mime_type)) return res.status(400).json({ error: 'play_to_end applies to YouTube items only' });
-    }
-    updates.push('play_to_end = ?'); values.push(on);
-  }
-  // #660 "Transparent background": widgets and HTML bundles only, the items with a page of ours.
-  if (has('transparent_bg')) {
-    const on = backgrounds.normalizeTransparentBg(req.body.transparent_bg);
-    if (on) {
-      const c = item.content_id ? db.prepare('SELECT mime_type FROM content WHERE id = ?').get(item.content_id) : null;
-      if (!backgrounds.transparentApplies({ widget_id: item.widget_id, mime_type: c && c.mime_type })) {
-        return res.status(400).json({ error: 'transparent_bg applies to widgets and HTML bundles only' });
-      }
-    }
-    updates.push('transparent_bg = ?'); values.push(on);
-  }
+  // The settings (play window, enabled, fit, conditions, weight, repeat, play to end, transparent
+  // background, mute): readItemSettings, shared with the add so the two cannot drift.
+  const settingMime = item.content_id ? (db.prepare('SELECT mime_type FROM content WHERE id = ?').get(item.content_id) || {}).mime_type : null;
+  const settings = readItemSettings(req.body, { ...item, mime_type: settingMime });
+  if (settings.error) return res.status(400).json({ error: settings.error });
+  for (const [col, v] of settings.cols) { updates.push(`${col} = ?`); values.push(v); }
   /*
    * ⚠️ #129's per-item mute, which this route never read.
    *
@@ -2595,7 +2794,6 @@ router.put('/:id/items/:itemId', requirePlaylistWrite, (req, res) => {
   if (!existing) return res.status(404).json({ error: 'item not found' });
   const { muted } = req.body;
   const mutedChanged = muted !== undefined && (existing.muted ? 1 : 0) !== (muted ? 1 : 0);
-  if (muted !== undefined) { updates.push('muted = ?'); values.push(muted ? 1 : 0); }
 
   // #105 replace: swap the item's content/widget in place while preserving zone_id,
   // duration, sort_order and schedule rows. playlist_items is normalized (no
@@ -2894,7 +3092,7 @@ router.post('/:id/items/selection', requirePlaylistWrite, (req, res) => {
 
     if (action === 'duration') {
       const d = req.body.duration_sec;
-      if (typeof d !== 'number' || d < 1) return res.status(400).json({ error: 'duration_sec must be a positive integer' });
+      if (!Number.isInteger(d) || d < 1 || d > MAX_ITEM_DURATION_SEC) return res.status(400).json({ error: `duration_sec must be a whole number of seconds from 1 to ${MAX_ITEM_DURATION_SEC}` });
       const up = db.prepare("UPDATE playlist_items SET duration_sec = ?, updated_at = strftime('%s','now') WHERE id = ?");
       db.transaction(() => { for (const r of rows) { if (!r.child_playlist_id) up.run(d, r.id); } })();
       markDraft(req.params.id, req, `Set duration on ${rows.length} item(s)`);
@@ -3067,6 +3265,9 @@ router.post('/:id/items/bulk', requirePlaylistWrite, async (req, res) => {
     if (content_ids.length > MAX_BULK_ITEMS) {
       return res.status(400).json({ error: `Too many items in one request. The limit is ${MAX_BULK_ITEMS}; send them in batches.` });
     }
+    if (content_ids.some((c) => typeof c !== 'string')) return res.status(400).json({ error: 'content_ids must be an array of content IDs (strings)' });
+    const badZone = idFieldError(req.body, ['zone_id']);
+    if (badZone) return res.status(400).json({ error: badZone });
 
     if (zone_id) {
       const zone = db.prepare('SELECT lz.id FROM layout_zones lz JOIN layouts l ON l.id = lz.layout_id WHERE lz.id = ? AND (l.is_template = 1 OR l.workspace_id = ?)').get(zone_id, req.playlist.workspace_id);
@@ -3159,24 +3360,51 @@ router.post('/:id/items/bulk', requirePlaylistWrite, async (req, res) => {
     res.status(inserted.length ? 201 : 400).json({ added: inserted, skipped });
   } catch (err) {
     if (corpGuard.send(res, err, req)) return;
+    if (isParameterShapeError(err) || constraintError(err)) throw err;
     console.error('Failed to bulk-add playlist items:', err);
     res.status(500).json({ error: 'Failed to add items' });
   }
 });
 
+const STALE_ORDER_MESSAGE = 'This playlist was changed since you opened it. Reload it and try again.';
 router.post('/:id/items/reorder', requirePlaylistWrite, (req, res) => {
   const { order } = req.body;
   if (!Array.isArray(order)) return res.status(400).json({ error: 'order must be an array of item IDs' });
 
-  const updateStmt = db.prepare('UPDATE playlist_items SET sort_order = ? WHERE id = ? AND playlist_id = ?');
-  const transaction = db.transaction(() => {
-    order.forEach((itemId, index) => {
-      updateStmt.run(index, itemId, req.params.id);
+  /*
+   * The list must be exactly this playlist's items, each once. An unknown or partial list used to
+   * answer 200: the listed rows were renumbered from 0 and collided with the others' old sort_order
+   * (the order then fell to SQLite's row order), and the playlist went to draft for nothing.
+   * Item ids are not stable across a Discard (it rebuilds the rows from the published structure,
+   * which carries no ids), so ids that are not this playlist's NOW are a 409 telling the client to
+   * reload, rather than a silent no-op.
+   */
+  const current = db.prepare('SELECT id, sort_order FROM playlist_items WHERE playlist_id = ? ORDER BY sort_order ASC, id ASC').all(req.params.id);
+  const ids = order.map((v) => (typeof v === 'number' || (typeof v === 'string' && /^\d+$/.test(v)) ? Number(v) : NaN));
+  if (ids.some((n) => !Number.isSafeInteger(n))) return res.status(400).json({ error: 'order must be an array of item IDs (integers)' });
+  if (new Set(ids).size !== ids.length) return res.status(400).json({ error: 'order lists an item more than once' });
+  const currentIds = new Set(current.map((r) => r.id));
+  const unknown = ids.filter((n) => !currentIds.has(n));
+  if (unknown.length) {
+    return res.status(409).json({
+      error: STALE_ORDER_MESSAGE,
+      code: 'STALE_ITEM_IDS', unknown_ids: unknown, current_ids: current.map((r) => r.id),
     });
-  });
-  transaction();
+  }
+  if (ids.length !== current.length) {
+    const listed = new Set(ids);
+    // QA pass 5 fresh-7: items missing from the list are, in practice, items someone else added since
+    // this page loaded. Same answer as unknown ids, so the page reloads instead of failing forever.
+    return res.status(409).json({ error: STALE_ORDER_MESSAGE, code: 'STALE_ITEM_IDS', missing_ids: current.filter((r) => !listed.has(r.id)).map((r) => r.id), current_ids: current.map((r) => r.id) });
+  }
 
-  markDraft(req.params.id, req, 'Reordered items');
+  // Nothing moved (same order, and no two items share a sort_order): no write, and no draft.
+  const unchanged = current.every((r, i) => r.id === ids[i] && (i === 0 || r.sort_order > current[i - 1].sort_order));
+  if (!unchanged) {
+    const updateStmt = db.prepare('UPDATE playlist_items SET sort_order = ? WHERE id = ? AND playlist_id = ?');
+    db.transaction(() => { ids.forEach((itemId, index) => updateStmt.run(index, itemId, req.params.id)); })();
+    markDraft(req.params.id, req, 'Reordered items');
+  }
 
   const items = db.prepare(`
     SELECT pi.*,
@@ -3202,11 +3430,16 @@ router.post('/:id/assign', requirePlaylistAssign, (req, res) => {
   const { device_id } = req.body;
   if (!device_id) return res.status(400).json({ error: 'device_id required' });
 
-  const device = db.prepare('SELECT id, workspace_id FROM devices WHERE id = ?').get(device_id);
+  const device = db.prepare('SELECT id, workspace_id, wall_id FROM devices WHERE id = ?').get(device_id);
   if (!device) return res.status(404).json({ error: 'Device not found' });
   if (device.workspace_id !== req.playlist.workspace_id) {
     if (!workspaceReachable(req, device.workspace_id)) return res.status(404).json({ error: 'Device not found' });
     return res.status(403).json({ error: 'Device is not in this playlist\'s workspace' });
+  }
+  // A wall panel plays its wall's playlist (lib/playlist-resolver-sql.js): one of its own would be
+  // saved and never shown, or, as it used to, tear the picture. Same answer as schedules give.
+  if (device.wall_id) {
+    return res.status(409).json({ error: 'This screen is part of a video wall, so it plays the wall\'s playlist. Assign the playlist to the wall instead, so every panel plays together.', code: 'WALL_PANEL', wall_id: device.wall_id });
   }
   // CORPORATE: a device override on a mandated screen would never play (the mandate outranks it).
   try { corpGuard.assertNotMandated(req, device_id); } catch (e) {
@@ -3243,7 +3476,12 @@ module.exports = router;
  * or the first no-op republish.
  */
 module.exports.adminLockRefused = adminLockRefused;
+module.exports.adminLockedFor = adminLockedFor;
+module.exports.ADMIN_LOCK_ERROR = ADMIN_LOCK_ERROR;
 module.exports.publishPlaylist = publishPlaylist; // #73: shared with the agency auto-publish path
+// QA pass 7: the workspace import (routes/status.js) checks an item's settings with the same rules as PUT /:id/items/:itemId.
+module.exports.itemSettingRules = { normalizePlayStamp, normalizeFitMode, parsePlayWhen, normalizeWeight, validateBlocks, schedulesForItem };
 module.exports.buildSnapshotItems = buildSnapshotItems;
 module.exports.emptyChildRefusal = emptyChildRefusal;
 module.exports.previewPayload = previewPayload;
+module.exports.editorPlaylistPayload = editorPlaylistPayload; // tests: which screens play the whole campaign

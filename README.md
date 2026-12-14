@@ -190,7 +190,7 @@ a kiosk and it has not been certified on hardware; see [docs/vega-player.md](doc
 
 ### Quick Start
 
-**Docker** is the simplest way to run it: see [Running ScreenTinker with Docker](docs/docker.md) for compose, HTTPS, the Android APK, backups and upgrades. From source:
+**Docker** is the simplest way to run it: see [Running ScreenTinker with Docker](docs/docker.md) for compose, HTTPS, the Android APK, backups and upgrades. The image runs the server as the unprivileged user `screentinker` (uid 1001), and re-owns an existing `/data` volume on its first start, so upgrading from an older image needs no manual step ([details](docs/docker.md#the-user-the-server-runs-as)). From source:
 
 ```bash
 git clone https://github.com/screentinker/screentinker.git
@@ -199,7 +199,7 @@ npm install
 SELF_HOSTED=true npm start
 ```
 
-The server starts on port 3001 (HTTP). If SSL certificates are present in `server/certs/`, it starts on port 3443 (HTTPS) with automatic HTTP-to-HTTPS redirect. Open the URL shown in the startup banner. The first registered user gets full access with all features unlocked.
+The server starts on port 3001 (HTTP). If SSL certificates are present in `server/certs/`, it starts on port 3443 (HTTPS) with automatic HTTP-to-HTTPS redirect. Open the URL shown in the startup banner. The first registered user gets full access with all features unlocked; with `SELF_HOSTED=true` that registration asks for the one-time **setup code** printed in the server log just below the banner (or preset with `ST_SETUP_CODE`).
 
 Schema migrations run automatically on first boot — no manual migration commands at any point in the lifecycle.
 
@@ -214,7 +214,8 @@ Schema migrations run automatically on first boot — no manual migration comman
 | `PORT` | HTTP port | `3001` |
 | `HTTPS_PORT` | HTTPS port (used when SSL certs are present) | `3443` |
 | `NODE_ENV` | Runtime env (`production` enables Express production optimizations + stricter error handling) | _(none)_ |
-| `SELF_HOSTED` | First user gets all features unlocked | `false` |
+| `SELF_HOSTED` | First user gets all features unlocked, and needs the setup code from the log. On/off switches accept `true`/`1`/`yes`/`on` (any case); an unrecognised value is warned about at boot and counts as off | `false` |
+| `ST_SETUP_CODE` | Self-hosted: presets the one-time setup code the first account must give (at least 8 letters or digits). Unset: a random code is printed in the server log on each start until the first account exists. Never logged; deleted after setup. | _(random)_ |
 | `OUTBOUND_ALLOW_HOSTS` | Hosts, `*.suffixes`, IPs or CIDRs that calendars, data sources, webhooks, OIDC and AI may reach on a private network (refused by default). Cloud metadata stays blocked. See [Outbound requests](docs/outbound-requests.md). | _(none)_ |
 | `OUTBOUND_ALLOW_PRIVATE` | Open every private-network range at once (single-tenant installs) | `false` |
 | `AI_TIMEOUT_SCALE` | Multiplies the AI timeouts (sign and image generation, Test, model discovery; speech-to-text can only be shortened, never lengthened past 10 minutes) for workspaces that have not chosen an **AI model speed** in Settings > AI. A number, clamped to `0.5`..`6`; `2` or `3` suits a model running on a CPU. Only this variable can go below 1. A reverse proxy's own read timeout still applies. See [AI timeouts](docs/ai-settings.md#timeouts). | `1` |
@@ -227,8 +228,8 @@ Schema migrations run automatically on first boot — no manual migration comman
 | `ST_HIDE_CURBSIDE` | Hide Curbside pickup and its widget type for new widgets; its customer and staff pages and APIs answer as if the feature did not exist. Data is kept. | `false` |
 | `ST_HIDE_KIOSK` | Hide the Kiosk page and its management API. `/api/kiosk/<id>/render` keeps working for screens. | `false` |
 | `ST_HIDE_QR_CODES` | Hide the QR codes page and menu entry. Printed tracked QR codes keep redirecting. | `false` |
-| `DISABLE_REGISTRATION` | Block new account creation (including OAuth auto-signup). First-user setup on an empty DB is still allowed. | `false` |
-| `DISABLE_HOMEPAGE` | Redirect `/` to `/app` instead of serving the marketing landing page. For internal-only self-hosted deployments. | `false` |
+| `DISABLE_REGISTRATION` | Block new account creation (including OAuth auto-signup). First-user setup on an empty DB is still allowed, and so is signing up from a workspace invite link, for the invited address. While it is `false` on a self-hosted server, Platform > Overview and Users say that anyone who can reach the server can create an account. | `false` |
+| `DISABLE_HOMEPAGE` | Redirect `/` to `/app` instead of serving the marketing landing page. For internal-only self-hosted deployments. (With `SELF_HOSTED=true`, `/` and `/pricing` already go to the setup form until the first account exists, and to `/app` after it: the marketing pages advertise the hosted cloud's trial and prices.) | `false` |
 | `VIEW_ONLY_ENABLED` | View-only display links (`/view/<token>`). Each display is still off until a workspace admin turns it on. `false` removes the feature from the instance — see [View-only display access](docs/view-only-access.md). | `true` when `SELF_HOSTED=true`, else `false` |
 | `VIEW_TRUSTED_PROXIES` | Comma-separated proxy addresses/CIDRs whose `X-Forwarded-For` the view-only **network** check and the [trusted networks](docs/lan-fence.md) fence believe. `cloudflare` stands for Cloudflare's published ranges. Unset = only the TCP peer counts. | unset |
 | `LAN_FENCE` | Self-hosted only: accept login-free writes (triggers, inbound hooks, room displays, staff links) only from these networks. Comma-separated CIDRs, addresses, `private` or `loopback`. Ignored on a hosted server, where each workspace sets its own. See [Trusted networks](docs/lan-fence.md). | unset (off) |
@@ -245,7 +246,7 @@ Schema migrations run automatically on first boot — no manual migration comman
 | `RATE_LIMIT_BACKSTOP` | Global abuse backstop: requests per minute allowed for ONE credential (dashboard session, API token, device token), wherever it connects from. Sits above the per-endpoint limits (login, uploads, MCP...), which are unchanged. Static assets, content downloads, `/download/*` and socket.io are never counted. `0` turns the backstop off entirely. | `6000` |
 | `RATE_LIMIT_BACKSTOP_ANON` | The same backstop for requests with no credential: per minute, per client IP, or per IP + device for player requests that name their device (`?device=`, `?device_id=`). Many panels behind one NAT do not share a bucket once they carry a token or device id. `0` stops limiting anonymous requests (credentialed ones still use `RATE_LIMIT_BACKSTOP`). A 429 carries `Retry-After` and `RateLimit` headers. | `6000` |
 | `RATE_LIMIT_CONTENT` | Content-library writes per minute, per client IP and endpoint: moving, renaming, tagging, deleting and starting an upload. Reads and the chunks of an upload already in progress are not counted. Raise it if several people behind one NAT do bulk library work and see "Too many requests, try again later". `0` turns this limit off (`RATE_LIMIT_BACKSTOP` still applies). | `30` |
-| `RATE_LIMIT_UPLOAD_CHUNKS` | Requests per minute, per client IP, for uploads already in progress (each 1 MB chunk is one request, sent one after another). The default is about 20 MB/s per IP, which a fast LAN upload can exceed: raise it, or `0` to turn this limit off (`RATE_LIMIT_BACKSTOP` still applies). Starting an upload counts against `RATE_LIMIT_CONTENT`, not this. | `1200` |
+| `RATE_LIMIT_UPLOAD_CHUNKS` | Requests per minute, per client IP, for uploads already in progress (each chunk is one request, sent one after another: 1 MB chunks, 2 MB for files from 64 MB, 4 MB from 512 MB). The default covers a large upload over a gigabit LAN; the dashboard waits and resends when it is refused (429 with Retry-After). Keep it under `RATE_LIMIT_BACKSTOP`, or `0` to turn this limit off (`RATE_LIMIT_BACKSTOP` still applies). Starting an upload counts against `RATE_LIMIT_CONTENT`, not this. | `4800` |
 | `MAX_FILE_SIZE` | Largest upload the server will accept. Bytes, or a suffix (`2GB`, `1500MB`). **A reverse proxy caps this independently** — see below. | `500MB` |
 | `COMMAND_QUEUE_TTL_MS` | How long the server holds commands and playlist-updates for a device that's offline at emit time (ms). Flushed in order on reconnect within this window; dropped past TTL. | `30000` |
 | `OTA_ALLOW_MANAGED_DEVICES` | Let Android players self-update even when an MDM/DPC owns the device. Off by default — see below before enabling. | `0` |
@@ -827,8 +828,9 @@ sudo chown -R screentinker:screentinker /opt/screentinker
 # your own shell, not by sudo, and fails with "Permission denied".
 sudo tee /etc/systemd/system/screentinker.service > /dev/null << 'EOF'
 [Unit]
-Description=ScreenTinker
-After=network.target
+Description=ScreenTinker Digital Signage Server
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
@@ -836,13 +838,19 @@ User=screentinker
 WorkingDirectory=/opt/screentinker/server
 ExecStart=/usr/bin/node server.js
 Restart=always
-# 78 = the server refused to start because Node is older than 22.14 - restarting will not help.
+RestartSec=5
+# 78 = the server refused to start because Node is below engines.node (lib/node-guard.js).
+# Restarting cannot fix that, so stop instead of looping.
 RestartPreventExitStatus=78
-Environment=PORT=3001
+# No start limit on purpose: unattended, the server should keep coming back on its own.
+# A process the kernel kills for memory is usually the image converter, which offers itself first;
+# systemd's default (stop) would take the whole server down with it.
+OOMPolicy=continue
 Environment=NODE_ENV=production
+Environment=PORT=3001
 Environment=SELF_HOSTED=true
 # Lock down an internal / provisioned-only instance (all accounts created by your
-# team). DISABLE_REGISTRATION closes self-service signup — first-user setup on an
+# team). DISABLE_REGISTRATION closes self-service signup; first-user setup on an
 # empty DB is still allowed, and the login page hides its "Create account" button
 # to match. DISABLE_HOMEPAGE sends `/` straight to the app instead of the
 # marketing landing page.
@@ -857,6 +865,9 @@ Environment=SELF_HOSTED=true
 # Environment=GRAPH_CLIENT_SECRET=...
 # Environment=GRAPH_SENDER_EMAIL=support@yourcompany.com
 # Environment=GRAPH_SENDER_NAME=Your Brand
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=screentinker
 
 [Install]
 WantedBy=multi-user.target
@@ -868,7 +879,9 @@ journalctl -u screentinker -f    # the startup banner, or the reason it stopped
 ```
 
 Then open `http://<server>:3001` (or your proxy's address) and register: with `SELF_HOSTED=true` the first account
-is the admin. If you update the code later, repeat the `npm ci --omit=dev` and `chown` lines, then
+is the admin. It needs the one-time setup code the server prints while it has no accounts
+(`journalctl -u screentinker | grep -A1 "SETUP CODE"`; a new one on every start until setup is done, so use the
+latest), or the value you preset in `ST_SETUP_CODE`. If you update the code later, repeat the `npm ci --omit=dev` and `chown` lines, then
 `sudo systemctl restart screentinker`.
 
 #### Nginx Example
@@ -968,12 +981,32 @@ Your database, uploads, and configuration are preserved — only code files are 
 
 ### Backups
 
+A complete backup is **three things**, and the database alone is not one of them:
+
+| What | Where (git checkout; Docker: under `/data`) | Why |
+|------|------|-----|
+| The database | `server/db/remote_display.db` | Everything you configured |
+| The encryption key | `server/certs/.jwt_secret`, or your `JWT_SECRET` if you set one | Two-factor secrets and every secret saved in the dashboard (integration and storage credentials, AI keys, view-only links) are encrypted with it. Without it a restored database signs everyone out, refuses every two-factor code (only recovery codes work, the platform admin's included) and cannot read those secrets. |
+| Uploaded media | `server/uploads/` | The files themselves; the database only names them |
+
+Keep the key file as private as the database (mode `600`, not in a shared folder): anyone holding
+both can decrypt every stored secret.
+
 The SQLite database is at `server/db/remote_display.db` and uploaded content is in
-`server/uploads/`. For a one-off DB copy (safe while the server runs):
+`server/uploads/`. For a one-off DB copy (safe while the server runs), use the server's own
+SQLite through `scripts/db-tool.js`. It makes the copy with `VACUUM INTO`, pauses the server's WAL
+checkpointer while it reads, and checks the copy:
 
 ```bash
-sqlite3 server/db/remote_display.db ".backup /path/to/backup.db"
+node scripts/db-tool.js snapshot server/db/remote_display.db /path/to/backup.db   # prints: ok
+node scripts/db-tool.js check /path/to/backup.db integrity                          # prints: ok
 ```
+
+> ⚠️ Do not point the host's `sqlite3` tool at the live database. Versions before 3.51.3 (Ubuntu
+> 24.04 ships 3.45.1) can corrupt a WAL database that the server is writing; that happened twice in
+> production. Platform admins can also download a consistent copy from the admin page
+> (**Download DB Backup**). That download is the database only: it does not contain the key or the
+> media, on purpose, so the file alone cannot decrypt anything. Keep the key and `uploads/` as well.
 
 **Recommended: nightly automated backups** via `scripts/backup.sh`. It takes an
 atomic DB snapshot plus a hard-linked, point-in-time copy of your content (durable
@@ -986,18 +1019,44 @@ retention and an error log. Add a cron entry:
 ```
 
 Override defaults with env vars if your layout differs:
-`SCREENTINKER_DIR` (default `/opt/screentinker`), `BACKUP_DIR`, `DB`, `UPLOADS`,
+`SCREENTINKER_DIR` (default `/opt/screentinker`), `BACKUP_DIR`, `DB`, `UPLOADS`, `CERTS`
+(default `$SCREENTINKER_DIR/server/certs`),
 `DAILY_KEEP` (7), `MONTHLY_KEEP` (12), `DB_KEEP_DAYS` (30). Backups land in
-`$BACKUP_DIR` (`remote_display-<ts>.db`, `content-latest/`, `content-<ts>/`,
-`content-monthly-<YYYYMM>/`) and each run appends to `$BACKUP_DIR/backup.log`.
+`$BACKUP_DIR` (`remote_display-<ts>.db` with its key beside it as `remote_display-<ts>.jwt_secret`,
+`content-latest/`, `content-<ts>/`, `content-monthly-<YYYYMM>/`) and each run appends to
+`$BACKUP_DIR/backup.log`. `$BACKUP_DIR` is created mode `700`, and the key copies are mode `600`.
+If you set `JWT_SECRET` yourself there is no key file to copy: the log says so, and that value must
+be kept with your backups.
+
+**Restore** (to this machine or a new one, same version or newer):
+
+```bash
+sudo systemctl stop screentinker
+cp backups/remote_display-<ts>.db         server/db/remote_display.db
+rm -f server/db/remote_display.db-wal server/db/remote_display.db-shm
+install -m 600 backups/remote_display-<ts>.jwt_secret server/certs/.jwt_secret   # or set the same JWT_SECRET
+rsync -a backups/content-<ts>/ server/uploads/        # or content-latest/ for the newest
+sudo systemctl start screentinker
+```
+
+If the server logs `[secrets] ⚠️ The encryption key does not match this database`, the key is not
+the one the database was used with: two-factor codes and saved secrets will not work until it is.
+Put the right key back and restart. If a new key is what you want, follow the lines after that
+message (it clears with `node scripts/db-tool.js forget-key-check <db>`, never the host `sqlite3`).
 
 ### Admin Recovery
 
-Locked out? Run this on the server to get a temporary admin token (1 hour):
+Locked out? Run this on the server to get a temporary admin token:
 
 ```bash
-node scripts/reset-admin.js
+node scripts/reset-admin.js                 # writes a single-use token to a 0600 file under certs/
+node scripts/reset-admin.js --list          # every unexpired grant, and when and from where it was used
+node scripts/reset-admin.js --revoke-all    # ends every recovery token and recovery session
 ```
+
+The token is single-use: its first request uses it up. Make that request
+`POST /api/auth/recovery/session` to get a session token for the dashboard, good until the same
+expiry (one hour at most); the script prints the exact commands.
 
 ### Forcing an update on one display
 

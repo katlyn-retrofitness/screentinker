@@ -8,7 +8,7 @@
 //  - write, read and agency tokens are refused;
 //  - token requests do not spend the per-IP pairing budget a site's NAT address shares;
 //  - failed codes lock out the token's OWNER (every token they hold), not the token or the IP;
-//  - each token still gets its own 5/min budget.
+//  - each token still gets its own 20/min budget.
 
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
@@ -188,19 +188,23 @@ test('failed codes lock out the OWNER across tokens; another owner and the per-I
   for (let i = 0; i < 5; i++) assert.equal((await pair(a, '00000' + i)).status, 404);
   const locked = await pair(b, seedDevice().code);
   assert.equal(locked.status, 429, 'a second token of the same owner buys no more guesses');
-  assert.match(locked.body.error, /failed pairing attempts/i);
+  // QA verify6-2: the lockout answers like the per-minute limit, with the lockout's wait.
+  assert.equal(locked.body.code, 'PAIR_RATE_LIMITED');
+  assert.ok(locked.body.retry_after > 60, String(locked.body.retry_after));
+  assert.match(locked.body.error, new RegExp(`Wait ${locked.body.retry_after} seconds, then try again`));
 
   const stranger = U.D;
   assert.equal((await pair(mint(stranger), seedDevice().code)).status, 200, 'a different owner on the same IP pairs');
   assert.equal((await pair(stranger.jwt, seedDevice().code)).status, 200, 'the IP itself is not locked by token failures');
 });
 
-test('each token has its own 5/min budget, apart from the per-IP one', async () => {
+test('each token has its own 20/min budget, apart from the per-IP one', async () => {
   const owner = U.A;
   const tok = mint(owner);
-  for (let i = 0; i < 5; i++) assert.equal((await pair(tok, seedDevice().code)).status, 200, `pair ${i + 1}`);
-  const sixth = await pair(tok, seedDevice().code);
+  for (let i = 0; i < 20; i++) assert.equal((await pair(tok, seedDevice().code)).status, 200, `pair ${i + 1}`);
+  const sixth = await pair(tok, seedDevice().code);   // the 21st
   assert.equal(sixth.status, 429);
-  assert.match(sixth.body.error, /too many requests/i);
+  assert.match(sixth.body.error, /too many pairing attempts\. wait \d+ seconds/i);
+  assert.equal(sixth.body.code, 'PAIR_RATE_LIMITED');
   assert.equal((await pair(mint(owner), seedDevice().code)).status, 200, 'a second token rolls out in parallel');
 });

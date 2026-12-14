@@ -41,6 +41,11 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 ENV NODE_ENV=production
+# The image is for running your own server: self-hosted mode (the first account needs the one-time
+# setup code from the log, no billing). A hosted operator overrides it with SELF_HOSTED=false and
+# HOSTED_INSTANCE=true. Without it a bare `docker run` was the hosted mode, where the first
+# stranger to register becomes the platform administrator.
+ENV SELF_HOSTED=true
 # Relocate all state onto the volume (config.js reads DATA_DIR; unset would use
 # the in-repo paths, which we do not want in a container).
 ENV DATA_DIR=/data
@@ -89,8 +94,27 @@ COPY brightsign/ /app/brightsign/
 COPY plugins/ /app/plugins/
 # #634: the native Raspberry Pi player for /download/pi (lib/deb-cache.js reads /app/native/dist).
 COPY --from=pi-deb /build/native/dist/ /app/native/dist/
-# Stream outputs (lib/stream-out.js): an image that adds Chromium runs its renderer as this user, not as root.
+# Stream outputs (lib/stream-out.js): an image that adds Chromium runs its renderer as this user, but
+# only while node itself is root (it needs root to switch to it), so with ST_UID=0 (see below).
 RUN useradd --system --no-create-home --shell /usr/sbin/nologin st-render
+# ⚠️ THE SERVER RUNS AS `screentinker` (1001:1001), NOT ROOT. node, and everything it starts (ffmpeg on
+# uploaded media, image and zip workers, plugin code), used to run as uid 0, so one bug in a demuxer
+# was root in the container with the whole image and /data writable. There is deliberately no USER
+# line: the entrypoint starts as root, re-owns /data (and the render caches below) the first time it
+# sees them owned by someone else, which is every volume an earlier image wrote, then drops to 1001
+# with setpriv. So an existing install upgrades with no manual step. Started as another user already
+# (compose `user:`, Kubernetes runAsUser) it just runs. And a derived image (docs/broadcast-docker.md)
+# can still `RUN apt-get` without a `USER root`. /app stays root-owned and read-only to the server.
+#
+# /data and /app/server/data are made the user's here so a NEW named volume starts out right (Docker
+# copies the image's /data, owner included, into an empty named volume) and the e-paper and player
+# raster caches (lib/embedded-cache.js, routes/player-raster.js write under /app/server/data) work.
+RUN groupadd --system --gid 1001 screentinker \
+    && useradd --system --uid 1001 --gid 1001 --create-home --home-dir /home/screentinker --shell /usr/sbin/nologin screentinker \
+    && mkdir -p /data /app/server/data \
+    && chown 1001:1001 /data /app/server/data
+COPY --chmod=755 docker/entrypoint.sh /usr/local/bin/screentinker-entrypoint.sh
 VOLUME ["/data"]
 EXPOSE 3001
+ENTRYPOINT ["/usr/local/bin/screentinker-entrypoint.sh"]
 CMD ["node", "server.js"]

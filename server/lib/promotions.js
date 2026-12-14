@@ -92,6 +92,8 @@ function activeFor(planId, interval, at = nowSec()) {
  */
 function validate(input, { existingId = null, at = nowSec() } = {}) {
   const b = input || {};
+  const badText = require('./api-errors').notTextField(b, ['name', 'headline']);
+  if (badText) return { error: `${badText} must be text`, field: badText };
   const name = String(b.name || '').trim();
   if (!name || name.length > 80) return { error: 'Give the sale a name (80 characters at most)' };
   const headline = String(b.headline || '').trim();
@@ -176,8 +178,8 @@ function couponParams(v, id) {
 async function create(input, stripe, createdBy) {
   const avail = salesAvailable(stripe);
   if (!avail.ok) throw Object.assign(new Error(avail.reason), { status: 503 });
-  const { value, error } = validate(input);
-  if (error) throw Object.assign(new Error(error), { status: 400 });
+  const { value, error, field } = validate(input);
+  if (error) throw Object.assign(new Error(error), { status: 400, field });
   const id = `promo_${require('crypto').randomUUID()}`;
   let coupon;
   try {
@@ -275,8 +277,8 @@ async function update(id, input, stripe) {
     return { promo: get(id), stripeWarning: null };
   }
 
-  const { value, error } = validate(merged, { existingId: id, at });
-  if (error) throw Object.assign(new Error(error), { status: 400 });
+  const { value, error, field } = validate(merged, { existingId: id, at });
+  if (error) throw Object.assign(new Error(error), { status: 400, field });
   const newCoupon = rerun || COUPON_FIELDS.some((f) => !same(value[f], p[f]));
   if (newCoupon) {
     const avail = salesAvailable(stripe);

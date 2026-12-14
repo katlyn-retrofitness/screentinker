@@ -9,6 +9,10 @@
  *   - its own playlist (playlist_source 'device', or an unclassified own id) and the playlists that
  *     playlist nests;
  *   - its own layout (not a template) with the zones, and its default content;
+ *   - the layout each brought playlist plays in (playlists.layout_id and published_layout_id, the
+ *     3.0 playlist layout, and a campaign item's layout), with its zones (QA pass 5 fresh-6: copied
+ *     verbatim, the playlist kept naming the OLD workspace's layout and zones, so the moved screen
+ *     changed when the old workspace edited or deleted that layout);
  *   - every content item, widget and kiosk page those reference, found by id;
  *   - the data sources, custom shaders and custom fonts they reference by key (slug, shader id, CSS
  *     family) — REUSED when the new workspace already has one with the same key, copied otherwise.
@@ -88,9 +92,14 @@ function ownPlaylistOf(db, device) {
 }
 
 function ownLayoutOf(db, device) {
-  if (!device.layout_id) return null;
-  const l = db.prepare('SELECT * FROM layouts WHERE id = ?').get(device.layout_id);
-  if (!l || l.is_template || l.workspace_id !== device.workspace_id) return null;
+  return layoutOfWorkspace(db, device.layout_id, device.workspace_id);
+}
+
+/** A layout of workspace `ws` (never a template: those are shared by every tenant), or null. */
+function layoutOfWorkspace(db, id, ws) {
+  if (!id) return null;
+  const l = db.prepare('SELECT * FROM layouts WHERE id = ?').get(id);
+  if (!l || l.is_template || l.workspace_id !== ws) return null;
   return l;
 }
 
@@ -145,7 +154,13 @@ function plan(db, device, toWs, { crossOrg = false } = {}) {
     const c = db.prepare('SELECT * FROM playlists WHERE id = ?').get(cid);
     if (c && c.workspace_id === src && !c.corporate) addPlaylist(c);
   }
-  if (layout) texts.push(layout.draft_zones);
+  // Every layout that travels: the screen's own, and the ones its brought playlists play in.
+  const layouts = new Map();
+  if (layout) layouts.set(layout.id, layout);
+  const addLayout = (id) => { const l = layoutOfWorkspace(db, id, src); if (l && !layouts.has(l.id)) layouts.set(l.id, l); };
+  for (const [, pl] of playlists) { addLayout(pl.layout_id); addLayout(pl.published_layout_id); }
+  for (const [, rows] of items) for (const it of rows) addLayout(it.layout_ref_id);
+  for (const [, l] of layouts) texts.push(l.draft_zones);
   if (defaultContent) content.set(defaultContent.id, defaultContent);
 
   // Ids referenced anywhere in what travels, to a fixed point (a widget can name content or a kiosk
@@ -171,7 +186,7 @@ function plan(db, device, toWs, { crossOrg = false } = {}) {
     scan(it.play_when);
   }
   for (const [, p] of playlists) { scan(p.published_snapshot); scan(p.published_structure); }
-  if (layout) scan(layout.draft_zones);
+  for (const [, l] of layouts) scan(l.draft_zones);
 
   // By-key references: a data source by slug, a shader by shader_id, a font by CSS family or id.
   const blob = texts.filter(Boolean).join('\n');
@@ -194,7 +209,7 @@ function plan(db, device, toWs, { crossOrg = false } = {}) {
   const bytes = [...content.values()].reduce((s, c) => s + (Number(c.file_size) || 0), 0);
   return {
     device_id: device.id,
-    own, layout, defaultContent, playlists, items, content, widgets, kiosk, byKey, reused,
+    own, layout, layouts, defaultContent, playlists, items, content, widgets, kiosk, byKey, reused,
     crossOrg,
     summary: {
       playlist_name: own ? own.name : null,
@@ -209,7 +224,8 @@ function plan(db, device, toWs, { crossOrg = false } = {}) {
       shaders: byKey.custom_shaders.length,
       fonts: byKey.custom_fonts.length,
       reused,
-      layout: !!layout,
+      layout: layouts.size > 0,
+      layouts: layouts.size,
       default_content: !!defaultContent,
     },
   };
@@ -243,6 +259,23 @@ function itemsFromSnapshot(snapshotText) {
 }
 
 /*
+ * QA pass 7 (friction): the copy is named "<name> (moved)" when the new workspace already has a
+ * playlist of that name, then "(moved 2)" and so on, so the store is not left with two "Store loop"
+ * playlists nobody can tell apart (one of them on an agency token, the other not). A name that is
+ * free there is kept as it is.
+ */
+function movedName(db, workspaceId, name) {
+  const taken = (n) => !!db.prepare('SELECT 1 FROM playlists WHERE workspace_id = ? AND lower(name) = lower(?) LIMIT 1').get(workspaceId, n);
+  const base = String(name == null ? '' : name);
+  if (!taken(base)) return name;
+  for (let i = 1; i < 100; i++) {
+    const n = i === 1 ? `${base} (moved)` : `${base} (moved ${i})`;
+    if (!taken(n)) return n;
+  }
+  return `${base} (moved ${crypto.randomBytes(2).toString('hex')})`;
+}
+
+/*
  * Write the copies (inside the move's transaction). Returns the new ids for the device row plus
  * `fileOps`: filesystem copies to do AFTER the transaction commits (a rolled-back preview must
  * leave no files behind).
@@ -262,10 +295,13 @@ function apply(db, p, toWs, { userId, actorId }) {
   for (const r of p.byKey.custom_shaders) idFor(r.id);
   // A font's id may appear in configs; its CSS family stays the same (it is what documents name).
   for (const r of p.byKey.custom_fonts) idFor(r.id);
-  let zones = [];
-  if (p.layout) {
-    idFor(p.layout.id);
-    zones = db.prepare('SELECT * FROM layout_zones WHERE layout_id = ?').all(p.layout.id);
+  // Each travelling layout and its zones (an older plan without `layouts` has only the screen's own).
+  const layouts = p.layouts || new Map(p.layout ? [[p.layout.id, p.layout]] : []);
+  const zonesOf = new Map();
+  for (const l of layouts.values()) {
+    idFor(l.id);
+    const zones = db.prepare('SELECT * FROM layout_zones WHERE layout_id = ?').all(l.id);
+    zonesOf.set(l.id, zones);
     for (const z of zones) idFor(z.id);
   }
 
@@ -314,15 +350,15 @@ function apply(db, p, toWs, { userId, actorId }) {
       config, draft_config: draft,
     });
   }
-  let layoutId = null;
-  if (p.layout) {
-    layoutId = map.get(p.layout.id.toLowerCase());
-    copyRow(db, 'layouts', p.layout, {
-      id: layoutId, workspace_id: toWs, user_id: p.crossOrg ? userId : p.layout.user_id, team_id: null,
-      draft_zones: remap(p.layout.draft_zones, map),
+  for (const l of layouts.values()) {
+    const newLayoutId = map.get(l.id.toLowerCase());
+    copyRow(db, 'layouts', l, {
+      id: newLayoutId, workspace_id: toWs, user_id: p.crossOrg ? userId : l.user_id, team_id: null,
+      draft_zones: remap(l.draft_zones, map),
     });
-    for (const z of zones) copyRow(db, 'layout_zones', z, { id: map.get(z.id.toLowerCase()), layout_id: layoutId });
+    for (const z of zonesOf.get(l.id) || []) copyRow(db, 'layout_zones', z, { id: map.get(z.id.toLowerCase()), layout_id: newLayoutId });
   }
+  const layoutId = p.layout ? map.get(p.layout.id.toLowerCase()) : null;
 
   // Children before parents so a parent's child_playlist_id points at a row that exists.
   const order = [...p.playlists.values()].sort((a, b) => (a.id === (p.own && p.own.id) ? 1 : 0) - (b.id === (p.own && p.own.id) ? 1 : 0));
@@ -331,10 +367,14 @@ function apply(db, p, toWs, { userId, actorId }) {
     const newId = map.get(pl.id.toLowerCase());
     const smart = !!pl.smart_rules;
     copyRow(db, 'playlists', pl, {
-      id: newId, workspace_id: toWs, user_id: p.crossOrg ? userId : pl.user_id,
+      id: newId, workspace_id: toWs, user_id: p.crossOrg ? userId : pl.user_id, name: movedName(db, toWs, pl.name),
       corporate: 0, published_composable: null, published_composable_of: null,
       smart_rules: smart ? null : pl.smart_rules, published_smart_rules: smart ? null : pl.published_smart_rules,
       published_snapshot: remap(pl.published_snapshot, map), published_structure: smart ? null : remap(pl.published_structure, map),
+      // The playlist's own layout moves to the copy made above (a template keeps its shared id), and
+      // so do the zones its campaign structure names.
+      layout_id: mapId(pl.layout_id), published_layout_id: mapId(pl.published_layout_id),
+      published_campaign: remap(pl.published_campaign, map),
       updated_at: now(),
     });
     const insSched = db.prepare(`INSERT INTO playlist_item_schedules
@@ -351,7 +391,7 @@ function apply(db, p, toWs, { userId, actorId }) {
       const res = copyRow(db, 'playlist_items', it, {
         id: OMIT, playlist_id: newId,
         content_id: mapId(it.content_id), widget_id: mapId(it.widget_id), child_playlist_id: mapId(it.child_playlist_id),
-        zone_id: mapId(it.zone_id), slot_id: null, play_when: remap(it.play_when, map),
+        zone_id: mapId(it.zone_id), slot_id: null, play_when: remap(it.play_when, map), layout_ref_id: mapId(it.layout_ref_id),
       });
       for (const s of db.prepare('SELECT * FROM playlist_item_schedules WHERE playlist_item_id = ?').all(it.id)) {
         insSched.run(uuid(), res.lastInsertRowid, s.active_days, s.start_time, s.end_time, s.start_date, s.end_date, s.sort_order);
@@ -365,7 +405,7 @@ function apply(db, p, toWs, { userId, actorId }) {
     default_content_id: p.defaultContent ? map.get(p.defaultContent.id.toLowerCase()) : null,
     copied: { playlists: p.playlists.size, content: p.content.size, widgets: p.widgets.size, kiosk_pages: p.kiosk.size,
       data_sources: p.byKey.data_sources.length, shaders: p.byKey.custom_shaders.length, fonts: p.byKey.custom_fonts.length,
-      layout: !!p.layout },
+      layout: layouts.size > 0, layouts: layouts.size },
     fileOps,
   };
 }

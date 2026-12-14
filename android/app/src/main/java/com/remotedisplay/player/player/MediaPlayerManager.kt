@@ -478,7 +478,8 @@ class MediaPlayerManager(
 
     // Build a player with the shared end/error listener so BOTH the active and the preload player
     // advance/self-heal identically once either is the visible one.
-    private fun buildPlayer(): ExoPlayer = ExoPlayer.Builder(context).build().also { player ->
+    // StillClip: one decoder for every image clip on the native plane (#904).
+    private fun buildPlayer(): ExoPlayer = buildStillClipAwarePlayer(context).also { player ->
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 // Only the ACTIVE (view-attached) player drives advance; ignore the preload player's
@@ -547,6 +548,8 @@ class MediaPlayerManager(
 
     /** Generation that owns the cover, so a mount of something else cannot have it pulled away. */
     private var coverGeneration: Long = -1L
+    /** #1240: fade the cover out over this long once the clip renders (0 = drop it at once). */
+    private var coverFadeMs = 0
 
     private val clearCoverTimeout = Runnable { clearSwitchCover() }
 
@@ -567,6 +570,25 @@ class MediaPlayerManager(
      */
     private var coverBitmap: Bitmap? = null
 
+    /** The screen's background colour (#325/#660, MainActivity.applyBackground). The cover is filled with it. */
+    var stageBackgroundColor: Int = android.graphics.Color.BLACK
+
+    /*
+     * While the ImageView covers a switch, its empty area is filled with the screen's background.
+     * A picture that does not fill the screen (a 600x815 image, a letterboxed frame) leaves the rest
+     * of the ImageView transparent, and the incoming video rendering underneath showed around it for
+     * the frame or two before onRenderedFirstFrame took the cover down. Filled with the same colour
+     * the screen shows there anyway, the cover looks unchanged and hides the video until it goes.
+     */
+    private fun setCoverBackdrop(on: Boolean) {
+        try { if (on) imageView.setBackgroundColor(stageBackgroundColor) else imageView.background = null } catch (_: Throwable) {}
+    }
+
+    /** The cover fade (#1240) cut short by whatever takes the ImageView next; it shows at full strength again. */
+    private fun stopCoverFade() {
+        try { imageView.animate().cancel(); imageView.alpha = 1f } catch (_: Throwable) {}
+    }
+
     private fun captureCoverFrame(): Bitmap? = try {
         val tv = playerView.videoSurfaceView as? TextureView
         if (tv == null || !tv.isAvailable || tv.width <= 0 || tv.height <= 0) null
@@ -585,20 +607,32 @@ class MediaPlayerManager(
      * SurfaceView has no TextureView to read). A still bound for the video plane passes its own image
      * at UI size, so a switch between two of them shows that image instead of black (#904).
      */
-    private fun coverSwitchGap(generation: Long, incomingStill: Bitmap? = null) {
+    /*
+     * [preferStill]: cover with [incomingStill] even when the outgoing frame could be grabbed. After a
+     * wipe the screen already shows the incoming clip's first frame (the wipe's `to`); covering the
+     * cold prepare with the OUTGOING frame flashed the old clip back for a moment (#1240).
+     * [fadeMs]: once the clip renders, fade the cover out over it instead of dropping it (the
+     * default Crossfade, see VideoChange). 0 = drop it, as before.
+     */
+    private fun coverSwitchGap(generation: Long, incomingStill: Bitmap? = null, preferStill: Boolean = false, fadeMs: Int = 0) {
+        stopCoverFade()
+        coverFadeMs = 0
         /*
          * Coming from an IMAGE there is nothing to capture: the ImageView is already showing the
          * right pixels. Leaving it visible is both the correct still and free.
          */
         // Coming from an audio item the ImageView is showing its now-playing card, which is the
         // right still for exactly the same reason.
-        if ((currentType == MediaType.IMAGE || audioOnly) && imageView.drawable != null) {
+        if (!preferStill && (currentType == MediaType.IMAGE || audioOnly) && imageView.drawable != null) {
             coverGeneration = generation
+            coverFadeMs = fadeMs
+            setCoverBackdrop(true)
             mainHandler.removeCallbacks(clearCoverTimeout)
             mainHandler.postDelayed(clearCoverTimeout, COVER_MAX_MS)
             return
         }
-        val frame = (if (currentType == MediaType.VIDEO && !audioOnly) captureCoverFrame() else null) ?: incomingStill
+        val grabbed = if (!preferStill && currentType == MediaType.VIDEO && !audioOnly) captureCoverFrame() else null
+        val frame = grabbed ?: incomingStill
         if (frame == null) {
             /*
              * ⚠️ NOTHING TO HOLD, SO GO BACK TO BLACK. With no still to cover it, leaving the
@@ -609,6 +643,16 @@ class MediaPlayerManager(
             return
         }
         coverGeneration = generation
+        coverFadeMs = fadeMs
+        setCoverBackdrop(true)
+        /*
+         * #1240: framed the way the picture was on screen. A grabbed frame is the TextureView's, so it
+         * takes the outgoing clip's fit (VideoChange.outgoingFit); the wipe's last frame is the raw
+         * first frame of the incoming clip, so it takes the incoming fit. Left as whatever the last
+         * image set, a cover clip was covered letterboxed: bars for the length of the switch.
+         */
+        if (grabbed != null) imageView.scaleType = scaleTypeFor(VideoChange.outgoingFit(false, shownImageFit, shownVideoFit))
+        else if (preferStill) imageView.scaleType = scaleTypeFor(FullScreenFit.effective(itemFit, wallMode))
         imageView.setImageBitmap(frame)
         imageView.visibility = android.view.View.VISIBLE
         try { playerView.setKeepContentOnPlayerReset(true) } catch (e: Throwable) {}
@@ -624,8 +668,30 @@ class MediaPlayerManager(
     private fun clearSwitchCover() {
         if (coverGeneration != mountGeneration) return   // something else owns the ImageView now
         coverGeneration = -1L
+        val fade = coverFadeMs
+        coverFadeMs = 0
         mainHandler.removeCallbacks(clearCoverTimeout)
-        if (currentType != MediaType.VIDEO) return       // an image mount already took it over
+        if (currentType != MediaType.VIDEO) { setCoverBackdrop(false); return }   // an image mount already took it over
+        if (fade > 0 && imageView.visibility == android.view.View.VISIBLE && !audioOnly) {
+            /*
+             * #1240, the default Crossfade: the clip is rendering under the held frame now, so fade
+             * the frame out over it (Crossfade.glsl's smoothstep). The clip plays all the way through.
+             * A mount during the fade cancels it (stopCoverFade) and owns the ImageView from there.
+             */
+            val gen = mountGeneration
+            imageView.animate().alpha(0f).setDuration(fade.toLong())
+                .setInterpolator { VideoChange.ease(it) }
+                .withEndAction {
+                    imageView.alpha = 1f
+                    if (gen == mountGeneration && currentType == MediaType.VIDEO) {
+                        setCoverBackdrop(false)
+                        imageView.visibility = android.view.View.GONE
+                    }
+                }
+                .start()
+            return
+        }
+        setCoverBackdrop(false)
         imageView.visibility = android.view.View.GONE
         /*
          * Deliberately NOT setImageBitmap(null): the drawable may be the reused cover buffer, and
@@ -829,9 +895,13 @@ class MediaPlayerManager(
         try {
             // The outgoing image is the raw bitmap, framed by the fit it was mounted with; a captured
             // video frame is already view-sized. The incoming frame takes the next item's fit (#769).
-            val fromFrame = if (currentType == MediaType.IMAGE) shownImageFit else FullScreenFit.CONTAIN
-            fromFit = fitTransitionBitmapRotated(from, sw, sh, cw, ch, rot, fromFrame)
-            toFit = fitTransitionBitmapRotated(toBitmap, sw, sh, cw, ch, rot, FullScreenFit.effective(itemFit, wallMode))
+            // #1240: a captured video frame is the TextureView's, which is the clip's own shape for
+            // contain and cover: it takes the fit the clip was shown with (VideoChange.outgoingFit).
+            // Framed as contain, a cover clip got bars for the whole wipe. What the frames leave
+            // uncovered is the screen's background colour, as on screen, not black.
+            val fromFrame = VideoChange.outgoingFit(currentType == MediaType.IMAGE, shownImageFit, shownVideoFit)
+            fromFit = fitTransitionBitmapRotated(from, sw, sh, cw, ch, rot, fromFrame, stageBackgroundColor)
+            toFit = fitTransitionBitmapRotated(toBitmap, sw, sh, cw, ch, rot, FullScreenFit.effective(itemFit, wallMode), stageBackgroundColor)
         } catch (e: Throwable) { Log.w("MediaPlayerManager", "wipe fit failed: ${e.message}"); return false }
         view.play(fromFit, toFit, picked.first, picked.second, spec.durationMs) { swap() }
         return true
@@ -861,7 +931,9 @@ class MediaPlayerManager(
         // #769: the scale type changes with the bitmap, not before, so a wipe's outgoing image keeps
         // its own framing until the swap.
         shownImageFit = FullScreenFit.effective(itemFit, wallMode)
+        stopCoverFade()
         imageView.scaleType = scaleTypeFor(shownImageFit)
+        setCoverBackdrop(false)   // an image shows the screen's background around it, not a cover's fill
         imageView.visibility = android.view.View.VISIBLE
         youtubeWebView?.visibility = android.view.View.GONE
         exoPlayer?.stop()
@@ -1365,7 +1437,9 @@ class MediaPlayerManager(
         coverGeneration = -1L
         mainHandler.removeCallbacks(clearCoverTimeout)
         playerView.visibility = android.view.View.GONE
+        stopCoverFade()
         imageView.scaleType = ImageView.ScaleType.CENTER_CROP   // the card is drawn at the stage's aspect
+        setCoverBackdrop(false)
         try { imageView.setImageBitmap(card) } catch (e: Throwable) { Log.e("MediaPlayerManager", "audio card mount failed: ${e.message}") }
         imageView.visibility = android.view.View.VISIBLE
     }
@@ -1378,12 +1452,23 @@ class MediaPlayerManager(
         // in: the wipe overlay and a SurfaceView do not stack reliably, and nothing could wipe back
         // out of it anyway (no TextureView frame to grab).
         if (transition != null && transitionsActive() && !nativeEligible(fisheye = false, audio = false)) {
+            // One effect per change, picked here, so the live fade and the wipe never disagree.
+            val effect = Transitions.pick(transition)
+            // #1240: the default Crossfade fades the held outgoing frame out over the clip, which is
+            // already playing (VideoChange). From a picture we hold: a clip's frame or an image.
+            if (VideoChange.fadesLive(effect) && (currentType == MediaType.VIDEO || currentType == MediaType.IMAGE)) {
+                mountVideo(file, muted, fadeMs = transition.durationMs)
+                return
+            }
+            val spec = if (effect != null) TransitionSpec(listOf(effect), transition.durationMs) else transition
             val from = captureCurrentFrame()
             if (from != null) {
                 Thread {
                     val toBmp = extractFirstFrame(file.absolutePath)
                     mainHandler.post {
-                        if (toBmp != null && runWipe(toBmp, transition, from) { mountVideo(file, muted) }) return@post
+                        // The wipe ends on the clip's first frame: that is what covers the prepare
+                        // after it, not the outgoing frame again (#1240).
+                        if (toBmp != null && runWipe(toBmp, spec, from) { mountVideo(file, muted, wipeTo = toBmp) }) return@post
                         mountVideo(file, muted)
                     }
                 }.start()
@@ -1396,12 +1481,20 @@ class MediaPlayerManager(
     private fun mountVideo(
         file: File, muted: Boolean = false, audioCard: Bitmap? = null,
         imageAsVideo: Boolean = false, imageStill: Bitmap? = null, onImageFallback: (() -> Unit)? = null,
+        holdPlane: Boolean = false,
+        wipeTo: Bitmap? = null, fadeMs: Int = 0,
     ) {
         clearImageAsVideoState()
         val myGeneration = ++mountGeneration
         // #298: grab the outgoing frame BEFORE currentType moves — captureCurrentFrame() reads it.
         // Not for audio: it shows its card at once and never renders a frame to take a cover down.
-        if (audioCard == null) coverSwitchGap(myGeneration, imageStill)
+        // holdPlane (#904): image clip to image clip on a kept decoder, where the plane itself holds
+        // the outgoing picture at full resolution until the incoming one renders; no cover needed.
+        if (holdPlane) {
+            try { playerView.setKeepContentOnPlayerReset(true) } catch (_: Throwable) {}
+        } else if (audioCard == null) coverSwitchGap(myGeneration, wipeTo ?: imageStill, preferStill = wipeTo != null, fadeMs = fadeMs)
+        // The cover above framed the OUTGOING clip with its own fit; from here the incoming one is shown.
+        shownVideoFit = FullScreenFit.effective(itemFit, wallMode)
         if (imageAsVideo) {
             // Set BEFORE the player starts, so its loop and fault handling treat it as a still.
             imageAsVideoActive = true
@@ -1569,9 +1662,20 @@ class MediaPlayerManager(
          * The cover is the image itself at UI size, only when the outgoing item is on the native plane
          * (nothing to grab there); from an image the ImageView already shows the right pixels.
          */
-        val still = if (currentType == MediaType.VIDEO && !audioOnly && original != null)
+        /*
+         * Image clip to image clip on a decoder sized for all of them: the decoder is kept, and the
+         * plane shows the outgoing image at full resolution until the incoming one renders. The
+         * UI-size still on top would only be a visible drop in resolution between the two (#904).
+         */
+        val holdPlane = StillClip.holdPlaneOnSwitch(
+            outgoingIsImageClip = currentType == MediaType.VIDEO && imageAsVideoActive,
+            onNativePlane = nativePlayerView != null && playerView === nativePlayerView,
+            decoderSizedForImageClips = exoPlayer?.decoderSizedForImageClips() == true,
+        )
+        val still = if (!holdPlane && currentType == MediaType.VIDEO && !audioOnly && original != null)
             decodeBox().let { (w, h) -> ImageLoader.decodeFile(original, w, h) } else null
-        mountVideo(file, muted = true, imageAsVideo = true, imageStill = still, onImageFallback = onFallback)
+        if (holdPlane) Log.i("MediaPlayerManager", "Image clip switch: holding the video plane (decoder kept)")
+        mountVideo(file, muted = true, imageAsVideo = true, imageStill = still, onImageFallback = onFallback, holdPlane = holdPlane)
         return true
     }
 
@@ -1727,6 +1831,8 @@ class MediaPlayerManager(
     private var wallMode = false
     private var itemFit: String? = null
     private var shownImageFit = FullScreenFit.CONTAIN
+    // #1240: the fit the clip on screen was mounted with (its TextureView has that shape).
+    private var shownVideoFit = FullScreenFit.CONTAIN
 
     fun setItemFit(fitMode: String?) {
         itemFit = fitMode

@@ -9,7 +9,7 @@
 //   expired    neutral past its expiry date, or deactivated by the expiry sweep
 // "Uploading", "processing" and "failed" belong to the upload queue: a row exists only once ready.
 
-import { t } from '../../i18n.js';
+import { t, tn } from '../../i18n.js';
 
 export const BUNDLE_MIME = 'application/vnd.screentinker.bundle+zip';
 export const HOLD_MIME = 'application/x-st-hold';
@@ -44,6 +44,27 @@ export function isHeic(c) {
   if (!c) return false;
   if (c.mime_type) return HEIC_MIME_RE.test(String(c.mime_type));
   return HEIC_EXT_RE.test(String(c.filepath || ''));
+}
+
+/*
+ * QA pass 9 fresh9-1: a video in a codec NO screen plays as it is (ProRes and DNxHD from an edit
+ * suite, CineForm, MPEG-1/MPEG-2). The server makes an H.264 copy that every screen plays instead
+ * (server lib/video-variants.js ALWAYS_H264_CODECS, which this list must match), so the item is
+ * marked "Converted for screens" with the reason, like a HEIC photo: until then a browser player
+ * would play its sound over an empty screen. The codec is read at upload (content.video_codec) and
+ * only counts for the file it was read from.
+ */
+export const CONVERTED_CODECS = Object.freeze({ prores: 'ProRes', dnxhd: 'DNxHD', cfhd: 'CineForm', mpeg2video: 'MPEG-2', mpeg1video: 'MPEG-1' });
+export function convertedCodec(c) {
+  if (!c || !c.video_codec || !c.filepath || c.remote_url) return null;
+  const file = String(c.filepath).split('/').pop();
+  if (c.video_codec_file && c.video_codec_file !== file) return null;
+  const k = String(c.video_codec).toLowerCase();
+  return Object.prototype.hasOwnProperty.call(CONVERTED_CODECS, k) ? CONVERTED_CODECS[k] : null;
+}
+export function convertedCodecHint(c) {
+  const name = convertedCodec(c);
+  return name ? t('library.codec.hint', { codec: name }) : '';
 }
 
 /** A file whose bytes this server holds (as opposed to a link, a stream, an input or a hold). */
@@ -141,4 +162,23 @@ export const TYPE_ICONS = {
 };
 export function typeIcon(key, size = 32) {
   return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">${TYPE_ICONS[key] || TYPE_ICONS.image}</svg>`;
+}
+
+/*
+ * hands-2: the playlists "Add to playlist" offers. Auto-generated ones used to be left out, and they
+ * are the ones a new account's screens actually play (onboarding makes "<Screen> playlist"), so the
+ * dialog said there was no playlist at all. Now every playlist is offered except a smart one (the
+ * bulk route refuses those: its rules choose its items) and an auto-generated one no screen plays (a
+ * schedule's throwaway, which nobody would look for). Each is labelled with how many screens play it
+ * (display_count, resolved on the server), and those come first.
+ */
+export function playlistChoices(playlists) {
+  return (Array.isArray(playlists) ? playlists : [])
+    .filter((p) => p && p.id && !p.smart_rules && (!p.is_auto_generated || Number(p.display_count) > 0))
+    .map((p) => {
+      const screens = Number(p.display_count) > 0 ? Number(p.display_count) : 0;
+      const name = String(p.name || '');
+      return { ...p, name, screens, label: screens ? tn('library.playlist.label_screens', screens, { name }) : name };
+    })
+    .sort((a, b) => (b.screens > 0) - (a.screens > 0) || a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
 }

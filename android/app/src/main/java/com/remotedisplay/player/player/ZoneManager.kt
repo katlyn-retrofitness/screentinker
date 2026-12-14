@@ -46,6 +46,13 @@ class ZoneManager(
     private val handler = Handler(Looper.getMainLooper())
     /** Whether the screen may make a sound at all (MediaPlayerManager.mayBeHeard). Set by MainActivity. */
     var mayBeHeard: () -> Boolean = { true }
+    /** Proof of play per zone (QA devices-p6-1). MainActivity sets onZonePlay and playLog.enabled. */
+    var onZonePlay: (String, ZonePlayLog.Play, Boolean) -> Unit = { _, _, _ -> }
+    val playLog = ZonePlayLog { event, play, completed -> try { onZonePlay(event, play, completed) } catch (_: Throwable) { } }
+    // A one-item zone's proof-of-play loop timer (see armPlayLoop).
+    private val zonePlayLoops = mutableMapOf<String, Runnable>()
+    /** When the campaign step on the stage ends (SystemClock.uptimeMillis), 0 outside a campaign (see armPlayLoop). */
+    var stageEndsAtMs: Long = 0L
     private val zoneViews = mutableMapOf<String, View>()
     private val zoneExoPlayers = mutableMapOf<String, ExoPlayer>()
     /*
@@ -179,6 +186,7 @@ class ZoneManager(
             // removeAllViews() here would detach those and black the screen on switch-back.
             cancelAllRotations()
             cancelAllTransitions()
+            endAllPlays()
             zoneViews.values.forEach { dropZoneView(it) }
             zoneViews.clear()
             zoneFaces.clear()
@@ -307,6 +315,51 @@ class ZoneManager(
         }
     }
 
+    /** Whether a zone moves on by itself: more than one item, or a scheduled one (see mountZoneItem). */
+    private fun rotates(assignments: List<JSONObject>): Boolean = assignments.size > 1 || assignments.any {
+        (it.optJSONArray("schedules")?.length() ?: 0) > 0
+            || !it.isNull("play_from") && it.optString("play_from").isNotEmpty()
+            || !it.isNull("play_until") && it.optString("play_until").isNotEmpty()
+    }
+
+    /*
+     * QA devices-p6-3: a zone that holds one item never shows another, so nothing would end its play
+     * and the server's stale-play sweep closed the row at the item's length + 60 s (completed=0) while
+     * the zone kept playing. Once per slot (the item's duration, 10 s when it has none) the play is
+     * ended and a new one started, as the full-screen player records each loop of a one-item playlist.
+     */
+    private fun armPlayLoop(zoneId: String, assignments: List<JSONObject>, activeIdx: Int) {
+        cancelPlayLoop(zoneId)
+        if (activeIdx < 0 || rotates(assignments) || !playLog.isOpen(zoneId)) return
+        val slot = WallZones.slotMs(assignments[activeIdx].optInt("duration_sec", 10))
+        val r = object : Runnable {
+            override fun run() {
+                if (zonePlayLoops[zoneId] !== this) return
+                // QA pass 8 devices-p8-1: no new row a few ms before the campaign step ends it.
+                val wait = ZonePlayLog.loopDeferMs(SystemClock.uptimeMillis(), stageEndsAtMs)
+                if (wait > 0) { handler.postDelayed(this, wait); return }
+                playLog.loop(zoneId)
+                if (playLog.isOpen(zoneId)) handler.postDelayed(this, slot) else zonePlayLoops.remove(zoneId)
+            }
+        }
+        zonePlayLoops[zoneId] = r
+        handler.postDelayed(r, slot)
+    }
+
+    private fun cancelPlayLoop(zoneId: String) {
+        zonePlayLoops.remove(zoneId)?.let { handler.removeCallbacks(it) }
+    }
+
+    /** A campaign step ends (QA pass 8 devices-p8-1): every zone's play ends and no loop re-opens one. */
+    fun endStagePlays() = endAllPlays()
+
+    /** Every zone's play ends: the stage is torn down (or rebuilt from scratch). */
+    private fun endAllPlays() {
+        zonePlayLoops.values.forEach { handler.removeCallbacks(it) }
+        zonePlayLoops.clear()
+        playLog.endAll()
+    }
+
     // Render assignment[index] in a zone, replacing its current view. If the zone
     // has more than one assignment it rotates: images/widgets advance on a duration
     // timer; videos advance when they end (single-item zones loop the video).
@@ -326,6 +379,9 @@ class ZoneManager(
         val activeIdx = zoneNextActive(assignments, index)
         val prevIdx = zoneLastIdx[zone.id] ?: -1
         zoneLastIdx[zone.id] = activeIdx
+        // Proof of play: the zone's previous item ends, this one starts (the web player's zoneLogShow).
+        playLog.shown(zone.id, if (activeIdx >= 0) assignments[activeIdx] else null)
+        armPlayLoop(zone.id, assignments, activeIdx)
 
         // A HOLD keeps (freeze) or clears (blank) what the zone shows for its duration, so it is
         // decided BEFORE the teardown below — freezing needs the outgoing view and player intact.
@@ -370,11 +426,7 @@ class ZoneManager(
         }
         val a = assignments[activeIdx]
         // Scheduled zones cycle even with one active item so windows re-evaluate.
-        val multi = assignments.size > 1 || assignments.any {
-            (it.optJSONArray("schedules")?.length() ?: 0) > 0
-                || !it.isNull("play_from") && it.optString("play_from").isNotEmpty()
-                || !it.isNull("play_until") && it.optString("play_until").isNotEmpty()
-        }
+        val multi = rotates(assignments)
         // Guarded by the zone's generation: a stale callback from an item already replaced is ignored.
         val advance: () -> Unit = { if (zoneGeneration[zone.id] == gen) showZoneItem(zone, assignments, activeIdx + 1, params) }
 
@@ -385,7 +437,10 @@ class ZoneManager(
         val contentId = if (a.isNull("content_id")) null else a.optString("content_id", null)
         val filepath = a.optString("filepath", "")
         val isMuted = a.optInt("muted", 0) == 1
-        val durationMs = a.optInt("duration_sec", 10).coerceAtLeast(3) * 1000L
+        // The web player's rule (Math.max(1, duration || 10)), shared with wall zones: a 1-2 s item in a
+        // zone used to play for 3 s here and keep its 1-2 s everywhere else. Live items dwell on their own
+        // (armLiveDwell), so 0 is never "stay" on this path.
+        val durationMs = WallZones.slotMs(a.optInt("duration_sec", 10))
 
         // Per-zone content switch log (fires on initial render AND each rotation), so
         // the live debug panel shows each zone advancing on its own interval.
@@ -1023,6 +1078,8 @@ class ZoneManager(
     private fun teardownZone(zoneId: String) {
         zoneGeneration[zoneId] = (zoneGeneration[zoneId] ?: 0) + 1   // stale callbacks are ignored
         cancelZoneRotation(zoneId)
+        cancelPlayLoop(zoneId)
+        playLog.ended(zoneId)   // its last item left the screen
         cancelZoneTransition(zoneId)
         zoneViews.remove(zoneId)?.let { dropZoneView(it) }
         forgetZoneHealth(zoneId)
@@ -1097,6 +1154,7 @@ class ZoneManager(
     fun cleanup() {
         cancelAllRotations()
         cancelAllTransitions()
+        endAllPlays()
         txEngine.shutdown()   // the GL context + thread are recreated on the next zone wipe
         zoneFaces.clear()
         zoneLastIdx.clear()

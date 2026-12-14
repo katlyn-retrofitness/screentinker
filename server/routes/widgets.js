@@ -18,6 +18,8 @@ const backgrounds = require('../lib/backgrounds');
 const pluginRegistry = require('../lib/plugins/registry');
 const { BUILTIN_WIDGET_TYPES } = require('../lib/plugins/reserved');
 const { redactSecrets, mergeSecrets, fieldsForWidget, redactConfigJson } = require('../lib/plugins/secrets');
+const { configFromBody } = require('../lib/widget-config-input');
+const { asText } = require('../lib/api-errors');
 
 function redactWidgetRow(row) {
   if (!row) return row;
@@ -128,17 +130,23 @@ function clockDatePosition(position) {
  * ⚠️ EMPTY MEANS "THE PLAYER'S OWN LOCALE", NOT ENGLISH (#323). The clock and date were formatted
  * with a hardcoded 'en-US', so a Spanish operator got "Wednesday, September 3" on a screen whose
  * dashboard, timezone and audience were all Spanish, with no setting anywhere to change it. An
- * empty locale now yields `undefined`, which is how toLocaleTimeString is told to use the runtime's
- * own locale — the right default for a screen standing in a particular country.
+ * empty locale now yields `__stLocale`, the screen's own language, worked out in the widget itself.
+ *
+ * qa-tv-2: that used to be the literal `undefined`, i.e. the JS engine's ICU default. On LG webOS 4
+ * (Chrome 53) that default is 'ko' even when the TV's UI language, navigator.language, is en-US, so
+ * the clock came out in Korean. CLOCK_LOCALE_JS picks navigator.language (then languages[0]) when
+ * the engine can format it, and 'en' otherwise; never the engine default.
  */
 const LOCALE_RE = /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}$/;
 // fixHourCycle (lib/hour-cycle.js): a 12-hour clock never shows 00:38 pm.
 const { FIX_HOUR_CYCLE_JS } = require('../lib/hour-cycle');
 
 function safeLocale(l) {
-  if (!l || typeof l !== 'string') return 'undefined';      // literal `undefined` in the emitted JS
-  return LOCALE_RE.test(l) ? `'${l}'` : 'undefined';
+  if (!l || typeof l !== 'string') return '__stLocale';     // the screen's language (CLOCK_LOCALE_JS)
+  return LOCALE_RE.test(l) ? `'${l}'` : '__stLocale';
 }
+// ES5: it runs on every engine the clock does, Chrome 53 and SSSP included (lib/screen-locale.js).
+const { CLOCK_LOCALE_JS, SCREEN_LOCALE_JS } = require('../lib/screen-locale');
 
 /*
  * Save-time gate. Returns an error string, or null when the value is fine. A widget config is
@@ -147,7 +155,7 @@ function safeLocale(l) {
  */
 function validateTimezone(config) {
   const tz = config && config.timezone;
-  if (tz === undefined || tz === null || tz === '') return null;   // absent is fine: safeTimezone -> UTC
+  if (tz === undefined || tz === null || tz === '') return null;   // absent is fine: the panel's own clock (renderClock)
   if (isRealTimezone(tz)) return null;
   return `"${String(tz).slice(0, 60)}" is not a time zone. Use an IANA name such as Europe/Madrid, `
        + 'America/New_York or UTC — a country name or a GMT offset will not work.';
@@ -217,8 +225,15 @@ function rssFeedCredentialsError(type, config) {
 router.post('/', (req, res) => {
   if (!req.workspaceId) return res.status(403).json({ error: 'No workspace context. Switch to a workspace before creating widgets.' });
   if (denyReadOnly(req, res)) return;   // a read-only member cannot create (PUT/DELETE use checkWidgetWrite)
-  const { widget_type, name, config } = req.body;
-  if (!widget_type || !name) return res.status(400).json({ error: 'widget_type and name required' });
+  const { widget_type } = req.body;
+  if (!widget_type || !req.body.name) return res.status(400).json({ error: 'widget_type and name required' });
+  if (typeof widget_type !== 'string') return res.status(400).json({ error: 'widget_type must be text', field: 'widget_type' });
+  const name = asText(req.body.name);
+  if (name === null) return res.status(400).json({ error: 'name must be text', field: 'name' });
+  // config is an object; a JSON string of one (what GET returns) is taken as that object.
+  const cfg = configFromBody(req.body.config);
+  if (cfg.error) return res.status(400).json({ error: cfg.error });
+  const config = cfg.value;
   if (!pluginRegistry.isAcceptedWidgetType(widget_type)) {
     return res.status(400).json({ error: 'Unknown widget_type' });
   }
@@ -226,6 +241,11 @@ router.post('/', (req, res) => {
   // which validates every value against the installed template. Here it would be a free blob.
   if (widget_type === 'template') {
     return res.status(400).json({ error: 'Create template widgets from the Templates library' });
+  }
+  // An emergency alert card exists only with its feed (lib/cap/feeds.js creates both together); a
+  // card made here would have no feed behind it and could never be edited or removed from the library.
+  if (widget_type === 'cap_alert') {
+    return res.status(400).json({ error: 'Create emergency alert cards from Emergency feeds' });
   }
   const tzErr = validateTimezone(config);
   if (tzErr) return res.status(400).json({ error: tzErr });
@@ -400,8 +420,13 @@ router.put('/:id', (req, res) => {
   if (!widget) return;
   if (corpMediaRefused(req, res, widget)) return;
 
-  const { name } = req.body;
-  let { config } = req.body;
+  const name = req.body.name === undefined || req.body.name === null ? req.body.name : asText(req.body.name);
+  if (name === null && req.body.name !== null) return res.status(400).json({ error: 'name must be text', field: 'name' });
+  // config is an object; a JSON string of one (what GET returns) is taken as that object, so a
+  // GET-modify-PUT round trip stores it once instead of encoding it a second time.
+  const cfg = configFromBody(req.body.config);
+  if (cfg.error) return res.status(400).json({ error: cfg.error });
+  let config = cfg.value;
   if (config && typeof config === 'object' && !Array.isArray(config)) {
     config = mergeSecrets(config, storedWidgetConfig(widget), fieldsForWidget(widget.widget_type));
   }
@@ -913,6 +938,15 @@ function renderLegacyLinkedWidget(linked, opts) {
   return renderWidgetHtml(widget.widget_type, config, common);
 }
 
+/* The first language a screen is set to show (lib/sign-translate.js), or null. Never fatal. */
+function screenLang(deviceId, workspaceId) {
+  if (!deviceId || !workspaceId) return null;
+  try {
+    const pref = require('../lib/sign-translate').screenLanguage(db, String(deviceId), workspaceId);
+    return pref && pref.langs && pref.langs[0] ? pref.langs[0] : null;
+  } catch (_) { return null; }
+}
+
 function renderWidgetHtml(type, config, opts = {}) {
   const iframeSandbox = opts.iframeSandbox || 'allow-scripts';
   config = config || {};
@@ -930,7 +964,8 @@ function renderWidgetHtml(type, config, opts = {}) {
       : require('../lib/social/widget').previewHtml(config);
     case 'directory-board': return opts.legacyDataFrame ? renderLegacyDirectoryBoard(config) : renderDirectoryBoard(config);
     case 'menu-board': {
-      const menuOpts = { dataMap: config && config.source && config.source.slug && opts.workspaceId ? require('../lib/data-sources/service').getWorkspaceDataMapSync(opts.workspaceId) : null };
+      // QA pass 7: prices are formatted in the screen's language unless the menu names a number format.
+      const menuOpts = { dataMap: config && config.source && config.source.slug && opts.workspaceId ? require('../lib/data-sources/service').getWorkspaceDataMapSync(opts.workspaceId) : null, locale: opts.language || null };
       return opts.legacyDataFrame ? renderLegacyMenuBoard(config, menuOpts) : require('../lib/menu-board').renderMenuBoard(config, menuOpts);
     }
     case 'directory-search': return opts.legacyDataFrame ? renderLegacyDirectorySearch(config, opts.workspaceId) : renderDirectorySearch(config);
@@ -961,6 +996,10 @@ function renderWidgetHtml(type, config, opts = {}) {
       fieldMarkers: opts.fieldMarkers,   // #790
       timezone: opts.timezone,
       clockTimezone: opts.clockTimezone,
+      language: opts.language,   // interactive slides: the Back bar in the screen's language
+      homeIdle: opts.homeIdle,   // QA devices-2: a linked page keeps its home slide's idle time
+      keysOpened: opts.keysOpened,   // QA devices-p5-2: opened from the remote
+      pageAddr: opts.pageAddr,   // QA devices-p9-1: its own address, for a srcdoc mount
     });
     default: {
       const plugin = pluginRegistry.getWidget(type);
@@ -984,10 +1023,19 @@ function renderWidgetHtml(type, config, opts = {}) {
           console.warn('[plugins] render failed for type "%s":', type, e.message);
         }
       }
-      return '<html><body style="color:white;background:black;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><h1>Unknown widget</h1></body></html>';
+      /*
+       * ⚠️ A QUIET BLANK, NOT A PAGE (QA gaps-10). This is what a screen shows when the widget's
+       * type is gone, which in practice means its plugin was disabled or removed. It used to be a
+       * full-screen "Unknown widget" in English on a public wall. The marker is for tests and
+       * support (view source), never shown.
+       */
+      return UNKNOWN_WIDGET_HTML;
     }
   }
 }
+
+const UNKNOWN_WIDGET_HTML = '<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="st-widget" content="unknown"></head>'
+  + '<body style="margin:0;background:transparent"></body></html>';
 
 // The widget editor's Preview is framed by the DASHBOARD, from the dashboard's own
 // origin, and the dashboard keeps its session JWT in localStorage. So preview HTML is
@@ -1330,6 +1378,15 @@ router.get('/:id/render', (req, res) => {
     // ...and for a slide clock or date with no zone of its own, only when the zone is known
     // (lib/widget-location.js screenPlace().timezoneKnown), so a default-UTC screen keeps its own clock.
     clockTimezone: place && place.timezone && place.timezoneKnown ? place.timezone : null,
+    // Interactive slides: the screen's language (Screen language setting), first of its languages.
+    // QA pass 7: a menu board formats its prices in it (lib/menu-board.js numberLocale).
+    language: (widget.widget_type === 'slide' || widget.widget_type === 'menu-board') ? screenLang(req.query.device, widget.workspace_id) : null,
+    // ...and a page opened from one keeps the home slide's idle time (QA devices-2, lib/slide-tap.js homeIdle).
+    homeIdle: widget.widget_type === 'slide' ? require('../lib/slide-tap').homeIdle(req.query) : null,
+    // ...and one opened by OK on the remote rings its first target (QA devices-p5-2, keysOpened).
+    keysOpened: widget.widget_type === 'slide' && require('../lib/slide-tap').keysOpened(req.query),
+    // ...and every slide knows its own address, which a srcdoc mount (the Tizen slide cache) has not (QA devices-p9-1).
+    pageAddr: widget.widget_type === 'slide' ? require('../lib/slide-tap').pageAddr(widget.id, req.query) : null,
   }));
 });
 
@@ -1635,7 +1692,14 @@ router.get('/preview-session/:id', (req, res) => {
 });
 
 function renderClock(c, legacy = false) {
-  const legacyTable = legacy ? require('../lib/tz-table').tzTable(safeTimezone(c.timezone), Date.now(), 400 * 24 * 3600 * 1000) : null;
+  /*
+   * No zone at all (a clock that follows a screen whose zone is not known, or a preview with no
+   * screen): the panel's own clock, the same as a slide clock with no zone. It used to be UTC. A
+   * zone that is set but not real still goes through safeTimezone (UTC beats a blank clock).
+   */
+  const ownClock = c.timezone === undefined || c.timezone === null || c.timezone === '';
+  const tzOpt = ownClock ? '' : `timeZone: '${safeTimezone(c.timezone)}', `;
+  const legacyTable = legacy && !ownClock ? require('../lib/tz-table').tzTable(safeTimezone(c.timezone), Date.now(), 400 * 24 * 3600 * 1000) : null;
   const datePosition = clockDatePosition(c.date_position);
   const dateFirst = datePosition === 'above' || datePosition === 'left';
   const row = datePosition === 'left' || datePosition === 'right';
@@ -1645,7 +1709,7 @@ function renderClock(c, legacy = false) {
   const dateHtml = c.show_date !== false ? '<div id="date"></div>' : '';
   const updateScript = legacy ? `
 function update() {
-  var now = new Date(), spans = ${JSON.stringify(legacyTable && legacyTable.spans || [])}, offset = spans[0].offset_min, i;
+  var now = new Date(), spans = ${JSON.stringify(legacyTable && legacyTable.spans || [])}, offset = spans.length ? spans[0].offset_min : -now.getTimezoneOffset(), i;
   for (i = 1; i < spans.length && now.getTime() >= spans[i].from_ms; i++) offset = spans[i].offset_min;
   var local = new Date(now.getTime() + offset * 60000), h = local.getUTCHours();
   var pad = function (n) { return ('0' + n).slice(-2); };
@@ -1655,9 +1719,9 @@ function update() {
   ${c.show_date !== false ? `document.getElementById('date').textContent = legacyDate(local, ${safeLocale(c.locale)}, ${JSON.stringify(['short', 'medium', 'long'].includes(c.date_format) ? c.date_format : 'long')});` : ''}
 }` : `
 function update() {
-  const opts = fixHourCycle(${safeLocale(c.locale)}, { hour12: ${c.format !== '24h'}, timeZone: '${safeTimezone(c.timezone)}', hour:'2-digit', minute:'2-digit'${c.show_seconds === false ? '' : ", second:'2-digit'"} });
+  const opts = fixHourCycle(${safeLocale(c.locale)}, { hour12: ${c.format !== '24h'}, ${tzOpt}hour:'2-digit', minute:'2-digit'${c.show_seconds === false ? '' : ", second:'2-digit'"} });
   document.getElementById('time').textContent = new Date().toLocaleTimeString(${safeLocale(c.locale)}, opts);
-  ${c.show_date !== false ? `document.getElementById('date').textContent = new Date().toLocaleDateString(${safeLocale(c.locale)}, { timeZone: '${safeTimezone(c.timezone)}', ${clockDateFormat(c.date_format)} });` : ''}
+  ${c.show_date !== false ? `document.getElementById('date').textContent = new Date().toLocaleDateString(${safeLocale(c.locale)}, { ${tzOpt}${clockDateFormat(c.date_format)} });` : ''}
 }`;
   return `<!DOCTYPE html><html><head><style>
   * { margin:0; padding:0; box-sizing:border-box; }
@@ -1671,6 +1735,7 @@ ${dateFirst ? dateHtml : ''}
 ${dateFirst ? '' : dateHtml}
 <script>
 ${FIX_HOUR_CYCLE_JS}
+${CLOCK_LOCALE_JS}
 function legacyDate(d, locale, format) {
   var enMonths = ['January','February','March','April','May','June','July','August','September','October','November','December'];
   var enDays = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
@@ -1984,10 +2049,12 @@ function renderRSS(c, opts = {}) {
 <div id="root"><div class="msg">Loading feed...</div></div>
 <script type="application/json" id="cfg">${jsonForScript(cfg)}</script>
 <script>
+${SCREEN_LOCALE_JS}
 (function () {
   var cfg = JSON.parse(document.getElementById('cfg').textContent);
   var root = document.getElementById('root');
   var items = cfg.seed;
+  var screenLoc = screenLocale();   // lib/screen-locale.js: never the engine default
   var own = cfg.own || [];
   var shown = [], ownShown = 0;
   var anim = null, rot = null, idx = 0;
@@ -2050,7 +2117,7 @@ function renderRSS(c, opts = {}) {
     var d = new Date(iso); if (isNaN(d.getTime())) return '';
     var mins = Math.round((Date.now() - d.getTime()) / 60000);
     if (mins < 60 && mins >= 0) return mins <= 1 ? 'just now' : mins + ' min ago';
-    try { return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); } catch (e) { return d.toDateString(); }
+    try { return d.toLocaleString(screenLoc, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); } catch (e) { return d.toDateString(); }
   }
   function headlines() {
     stop();

@@ -76,10 +76,13 @@ test('a device in another workspace, an unknown one or junk is never read (the r
   assert.equal(wl.screenPlace(db, 'x'.repeat(200), WS), null);
 });
 
-test('only a widget set to follow the screen changes; radar follows by default, weather and clock do not', () => {
+test('only a widget set to follow the screen changes; radar follows by default, weather and a zoned clock do not', () => {
   const place = wl.screenPlace(db, KENOSHA, WS);
   assert.equal(wl.followsScreen('weather', {}), false);
-  assert.equal(wl.followsScreen('clock', {}), false);
+  // hands-4: a clock with no zone and no source follows the screen; a typed zone or 'widget' stays.
+  assert.equal(wl.followsScreen('clock', {}), true);
+  assert.equal(wl.followsScreen('clock', { timezone: 'Asia/Tokyo' }), false);
+  assert.equal(wl.followsScreen('clock', { timezone_source: 'widget' }), false);
   assert.equal(wl.followsScreen('radar', {}), true);
   assert.equal(wl.followsScreen('radar', { location_source: 'fixed' }), false);
   assert.equal(wl.followsScreen('rss', { location_source: 'screen' }), false);
@@ -127,6 +130,45 @@ test('a clock following the screen shows the screen\'s zone', async () => {
   const w = await post({ widget_type: 'clock', name: 'Clock', config: { timezone: 'Asia/Tokyo', timezone_source: 'screen' } });
   assert.ok((await (await page(w.id, KENOSHA)).text()).includes('America/Chicago'));
   assert.ok((await (await page(w.id, null)).text()).includes('Asia/Tokyo'));
+});
+
+test('hands-4: a clock created with no time zone shows its screen\'s zone, not UTC', async () => {
+  const w = await post({ widget_type: 'clock', name: 'Bare clock', config: { format: '24h' } });
+  const html = await (await page(w.id, KENOSHA)).text();
+  assert.ok(html.includes('America/Chicago'), 'the screen\'s zone');
+  const fixed = await post({ widget_type: 'clock', name: 'Tokyo', config: { timezone: 'Asia/Tokyo' } });
+  assert.ok((await (await page(fixed.id, KENOSHA)).text()).includes('Asia/Tokyo'), 'a typed zone is kept');
+});
+
+/*
+ * regression-4: hands-4 was half fixed. A freshly paired screen has only the column's 'UTC' default
+ * and no reported zone, and a zoneless clock on it still came out in UTC while a slide clock on the
+ * same screen showed the panel's own time. Now it keeps the panel's clock too (no timeZone at all).
+ */
+test("regression-4: a zoneless clock on a screen whose zone is not known keeps the panel's own clock", async () => {
+  assert.equal(wl.applyPlace('clock', { format: '24h' }, wl.screenPlace(db, BARE, WS)).timezone, undefined, 'the UTC default is not applied');
+  assert.equal(wl.applyPlace('clock', { format: '24h' }, wl.screenPlace(db, KENOSHA, WS)).timezone, 'America/Chicago', 'a known zone still is');
+  assert.equal(wl.applyPlace('clock', { timezone: 'Asia/Tokyo', timezone_source: 'screen' }, wl.screenPlace(db, BARE, WS)).timezone, 'Asia/Tokyo', 'its own zone as the fallback');
+  assert.equal(wl.revSalt('clock', {}, wl.screenPlace(db, BARE, WS)), 0, 'nothing to reload for');
+  const w = await post({ widget_type: 'clock', name: 'Bare clock 2', config: { format: '12h', show_date: true } });
+  for (const dev of [BARE, null]) {
+    const html = await (await page(w.id, dev)).text();
+    assert.doesNotMatch(html, /timeZone:/, `no zone forced for ${dev}: the panel's own clock`);
+  }
+  // The compatibility clock (no Intl time zones) follows the panel's own offset as well.
+  const legacy = await (await fetch(`${base}/api/widgets/${w.id}/render?rev=1&device=${BARE}&compat=sssp1228`)).text();
+  const script = legacy.match(/<script>([\s\S]*?)<\/script>/)[1];
+  const instant = Date.UTC(2026, 11, 13, 7, 9, 0);
+  class FixedDate extends Date { constructor(...a) { super(...(a.length ? a : [instant])); } }
+  const box = () => ({ left: 0, right: 100, top: 0, bottom: 50 });
+  const elements = { time: { textContent: '', style: {}, getBoundingClientRect: box }, date: { textContent: '', style: {}, getBoundingClientRect: box } };
+  require('node:vm').runInNewContext(script, { Date: FixedDate, navigator: { language: 'en-US' }, document: { documentElement: { clientWidth: 1920, clientHeight: 1080 }, getElementById: (id) => elements[id] }, window: { innerWidth: 1920, innerHeight: 1080, addEventListener() {} }, setInterval() {} });
+  const local = new Date(instant);
+  const h = local.getHours() % 12 || 12;
+  assert.equal(elements.time.textContent, `${String(h).padStart(2, '0')}:${String(local.getMinutes()).padStart(2, '0')}:00 ${local.getHours() < 12 ? 'AM' : 'PM'}`);
+  // A clock that names UTC itself is still UTC.
+  const utc = await post({ widget_type: 'clock', name: 'UTC clock', config: { timezone: 'UTC' } });
+  assert.match(await (await page(utc.id, BARE)).text(), /timeZone: 'UTC'/);
 });
 
 /*

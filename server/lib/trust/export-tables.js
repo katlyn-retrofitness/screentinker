@@ -46,6 +46,9 @@ const EXPORTED = {
   workspace_members: { category: 'members', scope: ws() },
   workspace_invites: { category: 'members', scope: ws() },
   workspace_reviewers: { category: 'members', scope: ws() },
+  // member groups that hide dashboard pages (lib/page-access.js)
+  member_groups: { category: 'members', scope: ws() },
+  member_group_members: { category: 'members', scope: via('group_id', 'member_groups') },
   org_sso_providers: { category: 'members', scope: org() },
   org_sso_domains: { category: 'members', scope: org() },
   org_sso_only_requests: { category: 'members', scope: org() },
@@ -210,6 +213,9 @@ const EXPORTED = {
   activity_log: { category: 'audit', scope: { audit: true } },
   // what the server contacted on the organization's behalf (host level, lib/outbound-ledger.js)
   outbound_ledger: { category: 'outbound', scope: org() },
+  // OS update snoozes and formal risk acceptances (lib/os-risk.js): the organization's own record
+  os_risk_snoozes: { category: 'audit', scope: org() },
+  os_risk_acceptances: { category: 'audit', scope: org() },
 };
 
 // Not the organization's data (instance configuration, shared caches, other people's), or not data

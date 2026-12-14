@@ -163,7 +163,34 @@ router.get('/summary', (req, res) => {
   // device renamed or deleted since the play does not change what was played.
   const deviceNames = new Map(db.prepare('SELECT id, name FROM devices').all().map((d) => [d.id, d.name]));
   const byContent = summary.by_content;
-  const byDevice = summary.by_device.map((d) => ({ ...d, device_name: deviceNames.get(d.device_id) || null }));
+  /*
+   * QA pass 3 (journey-f19): a video wall's plays are logged once, on its leader panel, so the report
+   * showed one panel with every play and the others with none. The leader's row names its wall.
+   */
+  let wallOfLeader = new Map();
+  try {
+    wallOfLeader = new Map(db.prepare(`SELECT w.leader_device_id AS id, w.name, (SELECT COUNT(*) FROM video_wall_devices m WHERE m.wall_id = w.id) AS panels
+                                         FROM video_walls w WHERE w.leader_device_id IS NOT NULL`).all().map((w) => [w.id, { name: w.name, panels: w.panels }]));
+  } catch { /* no walls table: no wall rows */ }
+  const byDevice = summary.by_device.map((d) => ({ ...d, device_name: deviceNames.get(d.device_id) || null, wall: wallOfLeader.get(d.device_id) || null }));
+  /*
+   * QA pass 5 (fresh friction): a follower panel logs nothing (only the leader does), so on its own
+   * it read as a screen that played nothing all day. Each follower of this workspace's walls is
+   * listed with its wall and leader, so the report can say where its plays are counted.
+   */
+  let wallFollowers = [];
+  if (req.workspaceId) {
+    try {
+      wallFollowers = db.prepare(`SELECT m.device_id, w.id AS wall_id, w.name AS wall_name, w.leader_device_id
+                                    FROM video_wall_devices m JOIN video_walls w ON w.id = m.wall_id
+                                   WHERE w.workspace_id = ? AND w.leader_device_id IS NOT NULL AND m.device_id != w.leader_device_id
+                                     ${device_id ? 'AND m.device_id = ?' : ''}
+                                   ORDER BY w.name, m.grid_row, m.grid_col`)
+        .all(...[req.workspaceId, ...(device_id ? [String(device_id)] : [])])
+        .map((f) => ({ device_id: f.device_id, device_name: deviceNames.get(f.device_id) || null,
+          wall: { id: f.wall_id, name: f.wall_name }, leader_device_id: f.leader_device_id, leader_name: deviceNames.get(f.leader_device_id) || null }));
+    } catch { /* no walls table: no followers */ }
+  }
   const byHour = summary.by_hour;
   const byDay = summary.by_day;
   const overall = summary.overall;
@@ -179,6 +206,7 @@ router.get('/summary', (req, res) => {
     },
     by_content: byContent,
     by_device: byDevice,
+    wall_followers: wallFollowers,
     by_hour: byHour,
     by_day: byDay,
   });
@@ -232,24 +260,44 @@ router.get('/kiosk-sessions', (req, res) => {
 // filter at all - any authenticated user could export the entire platform's
 // play_logs. The added WHERE clause closes that pre-existing cross-tenant leak.
 router.get('/export', (req, res) => {
-  const { device_id, start, end } = req.query;
+  const { device_id, content_id, widget_id } = req.query;
   const range = resolveRange(req, res, { defaultStart: () => 0, defaultEnd: () => Math.floor(Date.now() / 1000) });
   if (!range) return;
   const { startEpoch, endEpoch } = range;
 
+  /*
+   * QA pass 8: a sponsor's file. Layout and Zone say where a play ran (a campaign's layout step and
+   * the zone of a poster), so the file needs no hand filtering, and content_id / widget_id narrow it
+   * to one item. Both are appended after the original columns, so a script reading them by position
+   * keeps working. A play row does not record its playlist (only its layout), so there is no
+   * playlist column. A 0 s row prints 0; an empty cell means the play has not ended.
+   */
   const scope = getPlayLogScope(req);
-  let sql = `SELECT pl.*, d.name as device_name FROM play_logs pl JOIN devices d ON pl.device_id = d.id WHERE pl.started_at >= ? AND pl.started_at <= ?${scope.sql}`;
+  let sql = `SELECT pl.*, d.name as device_name, lay.name AS layout_name, z.name AS zone_name
+    FROM play_logs pl JOIN devices d ON pl.device_id = d.id
+    LEFT JOIN layouts lay ON lay.id = pl.layout_id
+    LEFT JOIN layout_zones z ON z.id = pl.zone_id
+    WHERE pl.started_at >= ? AND pl.started_at <= ?${scope.sql}`;
   const params = [startEpoch, endEpoch, ...scope.params];
-  if (device_id) { sql += ' AND pl.device_id = ?'; params.push(device_id); }
+  if (device_id) { sql += ' AND pl.device_id = ?'; params.push(String(device_id)); }
+  if (content_id) { sql += ' AND pl.content_id = ?'; params.push(String(content_id)); }
+  if (widget_id) { sql += ' AND pl.widget_id = ?'; params.push(String(widget_id)); }
+  /*
+   * QA pass 9: a campaign's layout step has a row of its own named after the layout, which read as
+   * a played content item in a sponsor's file. Its zones' items have their own rows (with the
+   * layout in the Layout column), so the step row is left out unless ?include_layouts=1 asks.
+   */
+  if (!(req.query.include_layouts === '1' || req.query.include_layouts === 'true')) sql += " AND COALESCE(pl.trigger_type, '') != 'layout'";
   sql += ' ORDER BY pl.started_at ASC';
 
   const rows = db.prepare(sql).all(...params);
 
-  const header = 'Device,Content,Started,Ended,Duration (sec),Completed\n';
+  const header = 'Device,Content,Started,Ended,Duration (sec),Completed,Layout,Zone\n';
   const csv = header + rows.map(r => {
     const started = new Date(r.started_at * 1000).toISOString();
     const ended = r.ended_at ? new Date(r.ended_at * 1000).toISOString() : '';
-    return `${csvCell(r.device_name)},${csvCell(r.content_name)},"${started}","${ended}",${r.duration_sec || ''},${r.completed ? 'Yes' : 'No'}`;
+    const dur = r.duration_sec === null || r.duration_sec === undefined ? '' : r.duration_sec;
+    return `${csvCell(r.device_name)},${csvCell(r.content_name)},"${started}","${ended}",${dur},${r.completed ? 'Yes' : 'No'},${csvCell(r.layout_name || '')},${csvCell(r.zone_name || '')}`;
   }).join('\n');
 
   res.setHeader('Content-Type', 'text/csv');
@@ -274,7 +322,7 @@ router.get('/uptime', (req, res) => {
   const { startEpoch, endEpoch } = range;
 
   const scope = getWorkspaceDeviceFilter(req);
-  let sql = `SELECT dt.device_id, d.name as device_name,
+  let sql = `SELECT dt.device_id, d.name as device_name, d.created_at AS device_added_at,
     COUNT(*) as heartbeat_count,
     MIN(dt.reported_at) as first_seen,
     MAX(dt.reported_at) as last_seen
@@ -287,10 +335,16 @@ router.get('/uptime', (req, res) => {
 
   const uptimeData = db.prepare(sql).all(...params);
 
-  // Estimate uptime: heartbeats are every 15s, so heartbeat_count * 15 / total_period
-  const totalPeriod = endEpoch - startEpoch;
+  // Estimate uptime: heartbeats are every 15s, so heartbeat_count * 15 / period. QA pass 8: the
+  // period starts when the screen was added if that is later than the range start, so a screen paired
+  // today is not judged over 30 days it did not exist (it read ~0%).
   uptimeData.forEach(d => {
-    d.estimated_uptime_pct = Math.min(100, Math.round((d.heartbeat_count * 15 / totalPeriod) * 100 * 10) / 10);
+    const added = Number(d.device_added_at) || 0;
+    const from = Math.min(Math.max(startEpoch, added), endEpoch);
+    const period = Math.max(endEpoch - from, 15);
+    d.period_start = from;
+    d.estimated_uptime_pct = Math.min(100, Math.round((d.heartbeat_count * 15 / period) * 100 * 10) / 10);
+    delete d.device_added_at;
   });
 
   res.json(uptimeData);

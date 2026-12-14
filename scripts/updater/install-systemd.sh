@@ -25,13 +25,16 @@
 set -euo pipefail
 
 [ "$(id -u)" = 0 ] || { echo "Run as root (sudo)." >&2; exit 1; }
-# The unit's name: the README's install makes screentinker.service, while scripts/install-service.sh
-# made remotedisplay.service before this change. Unset, use whichever of the two exists (screentinker first).
+# The unit's name: the README and scripts/install-service.sh make screentinker.service, the Debian 13
+# and Raspberry Pi setup scripts make screentinker-server.service, and install-service.sh made
+# remotedisplay.service before 3.x. Unset, use the first of those that exists (#1170: the setup
+# scripts' name was missing here, so an upgrade on such a machine did not find its server).
 if [ -z "${SERVICE_NAME:-}" ]; then
   SERVICE_NAME=screentinker
-  if command -v systemctl >/dev/null 2>&1 && ! systemctl cat screentinker >/dev/null 2>&1 \
-      && systemctl cat remotedisplay >/dev/null 2>&1; then
-    SERVICE_NAME=remotedisplay
+  if command -v systemctl >/dev/null 2>&1; then
+    for _unit in screentinker screentinker-server remotedisplay; do
+      if systemctl cat "$_unit" >/dev/null 2>&1; then SERVICE_NAME="$_unit"; break; fi
+    done
   fi
 fi
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -101,6 +104,11 @@ install -m 755 "$SRC_DIR/st-updater.sh" "$LIB/st-updater.sh"
 install -d -m 755 -o root -g root "$DATA_DIR/updater"
 install -d -m 770 -o "$SVC_USER" "$REQ_DIR"
 REQ_DIR="$(cd "$REQ_DIR" && pwd -P)"   # st-updater.sh refuses a spool path with a symlink in it
+# The updater writes backups as the checkout's owner, never as root, so a backups directory of
+# its own must belong to that user.
+if [ "$BACKUP_DIR" = /var/backups/screentinker ] && [ "$APP_USER" != root ]; then
+  install -d -m 750 -o "$APP_USER" -g "$(id -gn "$APP_USER")" "$BACKUP_DIR"
+fi
 if [ "$APP_USER" = root ]; then
   echo "WARNING: $APP_DIR is owned by root, so git and npm ci (with its install scripts) run as root." >&2
   echo "         chown the checkout to an unprivileged user to keep them out of root." >&2

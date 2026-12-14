@@ -125,7 +125,14 @@ function recordsToTable(list) {
   });
   const order = [];
   const seenKey = new Set();
-  for (const r of flat.slice(0, 50)) for (const k of Object.keys(r)) if (!seenKey.has(k)) { seenKey.add(k); order.push(k); }
+  // Only the first MAX_COLUMNS columns are kept (rowsToTable), so only those are collected: every
+  // record is mapped over `order`, and 40,000 keys times 5,000 records blocked the event loop.
+  for (const r of flat.slice(0, 50)) {
+    for (const k of Object.keys(r)) {
+      if (order.length >= MAX_COLUMNS) break;
+      if (!seenKey.has(k)) { seenKey.add(k); order.push(k); }
+    }
+  }
   const rows = [order, ...flat.map((r) => order.map((k) => (r[k] == null ? '' : String(r[k]))))];
   return rowsToTable(rows, { headerRow: true });
 }
@@ -147,11 +154,32 @@ function toNumber(v, decimalComma) {
 
 function round(n) { return Math.round(n * 100) / 100; }
 
+/** The column a key_column setting names (its key or, case ignored, its header), or undefined. */
+function findKeyColumn(columns, keyColumn) {
+  const want = slugKey(keyColumn, '');
+  return columns.find((c) => c.key === want || c.name.toLowerCase() === String(keyColumn).toLowerCase());
+}
+
 /**
  * The flat variable map for a table.
  * opts: keyColumn (a column key or header name), maxRows, decimalComma, now
  */
 function flattenTable(table, opts = {}) {
+  /*
+   * QA pass 6 fresh6-2: a configured key column that is not in the data is a failed sync, not an
+   * 'ok' one. Without the column every {{ds:slug.key_...}} value went blank on the screens; as an
+   * error the last good data stays on screen (service.js) and the Data sources page says why.
+   * Checked before anything is built, for every tabular source (CSV, Sheets, REST, table, POS). A
+   * table with no columns at all (a REST list that is empty today) is left to its resolver, which
+   * decides whether empty is an error.
+   */
+  if (opts.keyColumn && table.columns.length && !findKeyColumn(table.columns, opts.keyColumn)) {
+    const { UserFacingError } = require('./http');
+    // QA pass 9: a header row from binary data carries control characters; each name is cleaned and capped.
+    const names = table.columns.map((c) => String(c.name == null ? '' : c.name).replace(/[\u0000-\u001f\u007f-\u009f\ufffd]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40) || '?');
+    const list = `its columns: ${names.slice(0, 12).join(', ')}${names.length > 12 ? ', ...' : ''}`;
+    throw new UserFacingError(`The key column "${String(opts.keyColumn).slice(0, 80)}" is not in the data (${list}). Put the column back, or change the key column in the data source's settings.`, 'key-column-missing');
+  }
   const out = {};
   let keys = 0;
   const put = (k, v) => {
@@ -186,8 +214,7 @@ function flattenTable(table, opts = {}) {
 
   // Lookup mode.
   if (opts.keyColumn) {
-    const want = slugKey(opts.keyColumn, '');
-    const keyCol = columns.find((c) => c.key === want || c.name.toLowerCase() === String(opts.keyColumn).toLowerCase());
+    const keyCol = findKeyColumn(columns, opts.keyColumn);
     if (keyCol) {
       const others = columns.filter((c) => c !== keyCol);
       for (const rec of records) {

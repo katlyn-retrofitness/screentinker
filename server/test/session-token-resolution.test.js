@@ -102,7 +102,7 @@ before(async () => {
   // Enroll TOTP, then log in again to obtain a genuine mfa_pending token. Since 3.0 enabling TOTP
   // ends every other session and returns a fresh one for this caller (token_version), which is
   // our "full session" fixture for the same account.
-  const setup = await jfetch('/api/auth/totp/setup', post(S.adminToken, {}));
+  const setup = await jfetch('/api/auth/totp/setup', post(S.adminToken, { password: PW }));
   const enabled = await jfetch('/api/auth/totp/enable', post(S.adminToken, { code: authenticator.generate(setup.body.secret) }));
   S.adminToken = enabled.body.token;
   const login = await jfetch('/api/auth/login', post(null, { email: S.adminEmail, password: PW }));
@@ -123,8 +123,10 @@ before(async () => {
     gdb.prepare('INSERT INTO recovery_grants (jti, expires_at, minted_by, note) VALUES (?,?,?,?)')
       .run(jti, Math.floor(Date.now() / 1000) + 3600, 'test', 'session-token-resolution');
     gdb.close();
+    // A recovery SESSION token (session_of), the reusable kind POST /api/auth/recovery/session
+    // hands out: the single-use token itself would be spent by the first of these surfaces.
     S.recoveryToken = jwt.sign(
-      { id: 'recovery-' + jti, email: 'admin@localhost', role: 'admin', recovery: true, jti },
+      { id: 'recovery-' + jti, email: 'admin@localhost', role: 'admin', recovery: true, jti, session_of: 'test-parent' },
       SECRET, { expiresIn: '1h' }
     );
   }

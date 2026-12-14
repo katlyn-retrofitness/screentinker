@@ -23,7 +23,8 @@
  * Values from the server reach the page through esc() or textContent only.
  */
 import { api } from '../api.js';
-import { t, tn } from '../i18n.js';
+import { t, tn, getLanguage } from '../i18n.js';
+import { openLanguageDialog, languageButtonHtml, languageButtonEl } from '../components/language-menu.js';
 import { esc, screenshotUrl, hydrateAuthImages } from '../utils.js';
 import { showToast } from '../components/toast.js';
 import { setUiMode } from '../components/ui-mode.js';
@@ -31,6 +32,7 @@ import { plansVisible } from '../components/plan-nudges.js';
 import { isPlatformAdmin, inManagerApp, openOutsideApp, isTouchFirst } from '../utils.js';
 import { renderStatsPrompt } from './dashboard.js';
 import { publishOrSubmit } from '../components/release.js';
+import { mountChangesRequested } from '../components/changes-requested-home.js';
 import { switchWorkspaceTo } from '../components/corporate-ui.js';
 import { mountStockPicker } from '../components/stock-picker.js';
 import { passkeysSupported, suggestedPasskeyName } from '../lib/passkeys.js';
@@ -43,6 +45,9 @@ import { upcomingChanges } from '../components/preview-at-time.js';
 import { mountMigrate, cleanup as cleanupMigrate } from './migrate.js';
 import { renderNews } from './simple-news.js';
 import { on, off } from '../socket.js';
+// Member groups: tiles and links for pages this person has hidden are not shown.
+import { pruneHiddenLinks, isPageHidden } from '../lib/hidden-pages.js';
+import { confirmDialog, openDialog } from '../components/library/dialog.js';
 
 const SAMPLE_URL = '/assets/samples/welcome-screen.jpg';
 const ACCEPT = 'image/*,video/*,audio/*';
@@ -55,6 +60,16 @@ function brandName() {
   return (document.getElementById('brandName')?.textContent || 'ScreenTinker').trim();
 }
 function online(d) { return d && d.status === 'online'; }
+/*
+ * QA pass 7 verify7-4: an imported screen no player has taken yet (GET /devices waiting_for_player)
+ * is "Waiting for a player", not Offline: nothing was ever there to go offline.
+ */
+function waiting(d) { return !!(d && d.waiting_for_player); }
+function statusLabel(d) {
+  if (d && d.plan_paused) return t('simple.status.paused');
+  if (waiting(d)) return t('dashboard.waiting_for_player');
+  return online(d) ? t('simple.status.online') : t('simple.status.offline');
+}
 
 // ---------------------------------------------------------------------------------------------
 // Shell: top bar + a centred column, the same proportions as the setup guide
@@ -71,6 +86,7 @@ export function shell(container, inner) {
           <button type="button" role="radio" aria-checked="true" data-simple-mode="simple">${esc(t('nav.view_simple'))}</button>
           <button type="button" role="radio" aria-checked="false" data-simple-mode="advanced">${esc(t('nav.view_advanced'))}</button>
         </div>
+        ${languageButtonHtml('simpleLangBtn')}
         <details class="simple-account">
           <summary>${esc(u.name || u.email || '')}</summary>
           <div class="simple-account-menu">
@@ -93,7 +109,10 @@ export function shell(container, inner) {
       </div>
     </div>
     <div class="simple-page">${inner}</div>`;
+  // Member groups (lib/hidden-pages.js): no tile or menu entry for a page this person has hidden.
+  pruneHiddenLinks(container, u);
   container.querySelector('[data-simple-mode="advanced"]').addEventListener('click', () => setUiMode('advanced'));
+  container.querySelector('#simpleLangBtn').addEventListener('click', () => openLanguageDialog({ returnFocusTo: 'simpleLangBtn' }));
   container.querySelectorAll('[data-outside]').forEach((b) => b.addEventListener('click', () => openOutsideApp(b.dataset.outside)));
   container.querySelector('[data-change-server]')?.addEventListener('click', () => window.STManager.changeServer());
   container.querySelectorAll('[data-switch-ws]').forEach((b) => b.addEventListener('click', async () => {
@@ -153,9 +172,12 @@ export function guideFrame({ step, total, icon, title, body, back = true, next =
 
 async function renderHome(container) {
   const canChange = simpleCanChange();
+  // Member groups: with the Screens page hidden, the home has no screen list (or Share under it).
+  const screensHidden = isPageHidden(cachedUser(), 'dashboard');
   const multiWs = switchableWorkspaces(cachedUser()).length > 0;
   shell(container, `
     <div id="simpleAdminNotices"></div>
+    <div id="simpleChangesRequested"></div>
     <h1 class="simple-h1">${esc(t(canChange ? 'simple.home.title' : 'simple.home.title_viewer'))}</h1>
     ${multiWs && currentWorkspace() ? `<p class="simple-where">${esc(t('simple.home.in_workspace', { name: workspaceLabel(currentWorkspace()) }))}</p>` : ''}
     ${canChange ? '' : `<p class="simple-muted simple-viewer-note">${esc(t('simple.home.viewer_note'))}</p>`}
@@ -171,14 +193,16 @@ async function renderHome(container) {
       ${canManageTeam() ? `<a class="simple-task" href="#/simple/team"><span class="simple-task-icon">&#128101;</span><span><strong>${esc(t('simple.task.team'))}</strong><small>${esc(t('simple.task.team_desc'))}</small></span></a>` : ''}
       <a class="simple-task" href="#/simple/help"><span class="simple-task-icon">&#10067;</span><span><strong>${esc(t('simple.task.help'))}</strong><small>${esc(t('simple.task.help_desc'))}</small></span></a>
     </div>
-    <h2 class="simple-h2">${esc(t('simple.home.your_screens'))}</h2>
-    <div id="simpleScreens" class="simple-screens"><p class="simple-muted">${esc(t('common.loading'))}</p></div>`);
+    ${screensHidden ? '' : `<h2 class="simple-h2">${esc(t('simple.home.your_screens'))}</h2>
+    <div id="simpleScreens" class="simple-screens"><p class="simple-muted">${esc(t('common.loading'))}</p></div>`}`);
 
   adminNotices(document.getElementById('simpleAdminNotices'));
+  if (canChange) simpleChangesRequested(document.getElementById('simpleChangesRequested'));
   if (canChange) freshnessLine(document.getElementById('simpleFreshness'));
   if (canChange) energyLine(document.getElementById('simpleEnergy'));
   if (canChange) aiSetupTask(container);
   const host = document.getElementById('simpleScreens');
+  if (!host) return;
   let devices = [];
   try { devices = await api.getDevices(); } catch { devices = []; }
   if (!document.contains(host)) return;
@@ -220,17 +244,23 @@ async function renderHome(container) {
     <${tag} class="simple-screen" ${canChange ? `href="#/simple/change?device=${encodeURIComponent(d.id)}" title="${esc(t('simple.task.change'))}"` : ''}>
       <span class="simple-screen-shot" data-shot="${esc(d.id)}">${d.screenshot_path ? `<img data-auth-src="${esc(screenshotUrl(d.id, d.screenshot_at || ''))}" alt="">` : '&#128250;'}</span>
       <span class="simple-screen-name">${esc(d.name)}</span>
-      <span class="simple-screen-status ${online(d) ? 'on' : 'off'}" data-sv-plain="${esc(d.id)}">${esc(d.plan_paused ? t('simple.status.paused') : online(d) ? t('simple.status.online') : t('simple.status.offline'))}</span>
+      <span class="simple-screen-status ${online(d) ? 'on' : 'off'}" data-sv-plain="${esc(d.id)}">${esc(statusLabel(d))}</span>
     </${tag}>`;
+    // verify7-4: a waiting screen gets "Pair a player", the Add screen guide with this screen
+    // already picked under "Takes the place of".
+    const pair = canChange && waiting(d) ? `
+      <p class="simple-muted">${esc(t('simple.waiting_hint'))}</p>
+      <a class="btn btn-primary btn-sm simple-screen-share" data-pair-waiting="${esc(d.id)}" href="#/add-screen?replaces=${encodeURIComponent(d.id)}">${esc(t('dashboard.pair_player_btn'))}</a>` : '';
     // Screen share (an editor, on a screen that can show one) and "What's coming up" under each card.
     const share = sharing && canShareTo(d) ? `
       <a class="btn btn-secondary btn-sm simple-screen-share" href="#/simple/share?device=${encodeURIComponent(d.id)}">&#128421;&#65039; ${esc(t('screen_share.start'))}</a>` : '';
-    return `<div class="simple-screen-wrap">${card}${mirrorLines(d)}${share}
+    return `<div class="simple-screen-wrap">${card}${pair}${mirrorLines(d)}${share}
     <details class="simple-coming" data-coming="${esc(d.id)}"><summary>${esc(t('simple.coming.title'))}</summary><div class="simple-coming-body"></div></details>
     </div>`;
   }).join('');
   // GHSA-rvxj (D): the stored screenshots are data-auth-src — a Bearer fetch, no token in the URL.
   hydrateAuthImages(host);
+  pruneHiddenLinks(host, cachedUser());
   // 3.0.1: a screenshot that arrives while the page is open replaces the card's picture — the server
   // asks for one after pairing and after new content (server/lib/preview-refresh.js), so a card no
   // longer shows the pairing code under "Playing" until somebody presses Screenshot.
@@ -244,6 +274,7 @@ async function renderHome(container) {
     const tasks = container.querySelector('.simple-tasks');
     const help = tasks && tasks.querySelector('a[href="#/simple/help"]');
     if (help) help.insertAdjacentHTML('beforebegin', `<a class="simple-task" href="#/simple/share"><span class="simple-task-icon">&#128421;&#65039;</span><span><strong>${esc(t('screen_share.start'))}</strong><small>${esc(t('screen_share.simple.task_desc'))}</small></span></a>`);
+    pruneHiddenLinks(tasks, cachedUser());
   }
   // Screen verification, in plain words: a screen that is online but showing a blank or frozen
   // picture says so here instead of "Playing". Silent when there is nothing to say.
@@ -290,6 +321,7 @@ async function aiSetupTask(container) {
   const sign = tasks.querySelector('a[href="#/simple/sign"]');
   const html = `<a class="simple-task" href="#/simple/ai-setup"><span class="simple-task-icon">&#10024;</span><span><strong>${esc(t('ai_setup.task'))}</strong><small>${esc(t(st.private ? 'ai_setup.task_desc_private' : 'ai_setup.task_desc'))}</small></span></a>`;
   if (sign) sign.insertAdjacentHTML('afterend', html);
+  pruneHiddenLinks(tasks, cachedUser());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -342,7 +374,7 @@ async function renderShare(container, presetId) {
           style="${picked.has(d.id) ? 'outline:3px solid var(--accent, #3b82f6);outline-offset:2px' : ''}">
           <span class="simple-screen-shot">${d.screenshot_path ? `<img data-auth-src="${esc(screenshotUrl(d.id, d.screenshot_at || ''))}" alt="">` : '&#128250;'}</span>
           <span class="simple-screen-name">${picked.has(d.id) ? '&#10003; ' : ''}${esc(d.name)}</span>
-          <span class="simple-screen-status ${online(d) ? 'on' : 'off'}">${esc(online(d) ? t('simple.status.online') : t('simple.status.offline'))}</span>
+          <span class="simple-screen-status ${online(d) ? 'on' : 'off'}">${esc(statusLabel(d))}</span>
         </button>`).join('')}</div>
         <div class="simple-done-actions"><button type="button" class="btn btn-primary simple-share-go" data-pick-next ${picked.size ? '' : 'disabled'}>${esc(t('screen_share.simple.next'))}</button></div>` }));
     hydrateAuthImages(container, { eager: true });
@@ -431,6 +463,29 @@ async function renderShare(container, presetId) {
  * "Not now" hides it for a week on this browser; nothing is stored on the server.
  */
 const FRESH_DISMISS_KEY = 'st_fresh_simple_dismissed';
+/*
+ * QA pass 9 (verify9-4): what a reviewer sent back, the Advanced home's card (components/
+ * changes-requested-home.js). Simple's Upload photos and Change what a screen shows go to review in a
+ * workspace that requires approval, and Simple has no Reviews page, so the home says it. Each item
+ * opens Change for the screen whose list it is (Make a sign for a sign).
+ */
+async function simpleChangesRequested(host) {
+  if (!host) return;
+  let devices = [];
+  try { devices = await api.getDevices(); } catch { devices = []; }
+  if (!document.contains(host)) return;
+  await mountChangesRequested(host, { hrefFor: (s) => simpleItemHref(s, devices), moreHref: null, max: 10 });
+}
+
+export function simpleItemHref(s, devices = []) {
+  if (s && s.resource_type === 'slide_deck') return '#/simple/sign';
+  if (s && s.resource_type === 'playlist') {
+    const d = (Array.isArray(devices) ? devices : []).find((x) => x && x.playlist_id && x.playlist_id === s.resource_id);
+    if (d) return `#/simple/change?device=${encodeURIComponent(d.id)}`;
+  }
+  return '#/simple/change';
+}
+
 async function freshnessLine(host) {
   if (!host) return;
   try {
@@ -625,7 +680,7 @@ async function renderTeam(container) {
       try { await api.cancelWorkspaceInvite(ws.id, b.dataset.cancel); loadPeople(); } catch (err) { showToast(err.message, 'error'); }
     }));
     people.querySelectorAll('[data-remove]').forEach((b) => b.addEventListener('click', async () => {
-      if (!window.confirm(t('simple.team.remove_confirm', { name: b.dataset.name }))) return;
+      if (!(await confirmDialog({ message: t('simple.team.remove_confirm', { name: b.dataset.name }), danger: true }))) return;
       try { await api.removeWorkspaceMember(ws.id, b.dataset.remove); loadPeople(); } catch (err) { showToast(err.message, 'error'); }
     }));
   }
@@ -683,6 +738,17 @@ async function renderTeam(container) {
  * A shared or hand-made list is never edited by Replace: another screen or a schedule may use it.
  */
 export async function showOnScreen(device, contentIds, how, ctx = {}) {
+  /*
+   * A screen that plays a LAYOUT (a playlist with zones, or a campaign that is one layout): the
+   * pictures go into the layout's MAIN zone only, through this screen's own zone playlist and a zone
+   * override (server lib/zone-overrides.js mainZoneForDevice). The other zones, the shared playlist
+   * and every other screen on it stay exactly as they are. Anything else: the plain path below.
+   */
+  if (how === 'replace' || how === 'add') {
+    let mz = null;
+    try { mz = await api.getDeviceMainZone(device.id); } catch { mz = null; }
+    if (mz && mz.zone && mz.zone.id) return showInMainZone(device, contentIds, how, mz, ctx);
+  }
   const devices = ctx.devices || [];
   const playlists = ctx.playlists || [];
   const usedByOthers = (pid) => devices.some((d) => d.id !== device.id && d.playlist_id === pid);
@@ -730,8 +796,110 @@ export async function showOnScreen(device, contentIds, how, ctx = {}) {
   }
   if (!playlistId) return { ok: true };
   device.playlist_id = playlistId;
-  const state = await publishOrSubmit(playlistId, { note: ctx.note || `From the Simple view: ${device.name}` });
+  const holdBack = await askAboutWaiting(playlistId, added, ctx);
+  const state = await publishOrSubmit(playlistId, { note: ctx.note || `From the Simple view: ${device.name}`, holdBack });
   return { ok: true, review: state === 'review' };
+}
+
+/*
+ * QA pass 9 fresh9-2: rows of a playlist that are waiting to go live, besides the ones just added.
+ *
+ * "Add to what it shows now" publishes the screen's list, and a publish puts EVERY row live. An
+ * agency contractor's upload lands as a draft row precisely so that an administrator's publish is
+ * its review (routes/agency.js), and another editor's unfinished change is a draft row too: the
+ * Simple view published both without a word ("The new items join what is already playing").
+ * Waiting = a switched-on row whose content or sign is not in the published snapshot (each
+ * published entry matches one row, so a second copy of a live photo counts). Nested playlists,
+ * layouts and head-office slots are flattened or rebuilt in the snapshot and are never counted.
+ */
+export function waitingRowsOf(pl, exceptIds = new Set()) {
+  if (!pl || pl.status !== 'draft' || !Array.isArray(pl.items)) return [];
+  let snap = [];
+  try { snap = typeof pl.published_snapshot === 'string' ? JSON.parse(pl.published_snapshot || '[]') : (pl.published_snapshot || []); } catch { snap = []; }
+  if (!Array.isArray(snap)) snap = [];
+  const key = (it) => (it.content_id ? 'c:' + it.content_id : it.widget_id ? 'w:' + it.widget_id : null);
+  const live = new Map();
+  for (const it of snap) { const k = it && key(it); if (k) live.set(k, (live.get(k) || 0) + 1); }
+  const out = [];
+  for (const it of pl.items) {
+    if (!it || it.enabled === 0 || it.child_playlist_id || it.layout_ref_id || it.slot_id) continue;
+    const k = key(it);
+    if (!k) continue;
+    const n = live.get(k) || 0;
+    if (n > 0) { live.set(k, n - 1); continue; }
+    if (!exceptIds.has(String(it.id))) out.push(it);
+  }
+  return out;
+}
+
+/*
+ * When the list has rows waiting besides `added` (row ids, as strings), name them and ask: put them
+ * on too, or only the new items (the others keep waiting: publishOrSubmit holdBack). Cancel removes
+ * the rows just added and changes nothing. Returns the row ids to hold back.
+ */
+async function askAboutWaiting(playlistId, added, ctx = {}) {
+  let pl = null;
+  try { pl = await api.getPlaylist(playlistId); } catch { return []; }
+  const waiting = waitingRowsOf(pl, added);
+  if (!waiting.length) return [];
+  const names = waiting.map((it) => it.filename || it.widget_name || t('simple.waiting.unnamed'));
+  const choice = ctx.waitingChoice || await new Promise((resolve) => {
+    let answer = 'cancel';
+    const d = openDialog({
+      title: t('simple.waiting.title'),
+      size: 'sm',
+      html: `<div class="lib-confirm-text">
+          <p class="lib-dialog-message">${esc(tn('simple.waiting.lead', waiting.length))}</p>
+          <ul class="simple-waiting-list" data-waiting-list>${names.slice(0, 12).map((n) => `<li>${esc(n)}</li>`).join('')}</ul>
+          ${names.length > 12 ? `<p class="lib-dialog-message">${esc(tn('simple.waiting.more', names.length - 12))}</p>` : ''}
+          <p class="lib-dialog-message">${esc(t('simple.waiting.question'))}</p>
+        </div>
+        <div class="lib-dialog-actions">
+          <button type="button" class="btn btn-secondary" data-waiting="cancel">${esc(t('common.cancel'))}</button>
+          <button type="button" class="btn btn-secondary" data-waiting="all">${esc(t('simple.waiting.all'))}</button>
+          <button type="button" class="btn btn-primary" data-waiting="mine">${esc(t('simple.waiting.mine'))}</button>
+        </div>`,
+      initialFocus: '[data-waiting="mine"]',
+      onRequestClose: () => { resolve(answer); return true; },
+    });
+    d.root.querySelectorAll('[data-waiting]').forEach((b) => b.addEventListener('click', () => { answer = b.dataset.waiting; d.requestClose('button'); }));
+  });
+  if (choice === 'all') return [];
+  if (choice === 'mine') return waiting.map((it) => it.id);
+  // Cancel: take back what was just added, so nothing changes.
+  for (const id of added) { try { await api.deletePlaylistItem(playlistId, id); } catch { /* already gone */ } }
+  const e = new Error(t('simple.waiting.cancelled'));
+  e.code = 'waiting_cancelled';
+  throw e;
+}
+
+/*
+ * The main zone of a layout screen (see showOnScreen). Its own zone playlist ("<Screen> · <Zone>") is
+ * reused when the server says it is this screen's and nothing else's (mz.override.own); otherwise
+ * one is made. 'add' starts a new one from what the zone plays now, so adding never drops anything.
+ * Published through the normal endpoint, so a workspace that reviews changes keeps it for review:
+ * the zone shows what it showed until then (an unpublished override changes nothing).
+ */
+async function showInMainZone(device, contentIds, how, mz, ctx = {}) {
+  let pid = mz.override && mz.override.own ? mz.override.playlist_id : null;
+  if (!pid) {
+    const pl = await api.createPlaylist(mz.own_name, t('simple.zone.playlist_desc', { screen: device.name || '', zone: mz.zone.name || '' }));
+    pid = pl.id;
+    if (how === 'add') for (const it of mz.current || []) await api.addPlaylistItem(pid, it);
+  } else if (how === 'replace') {
+    const items = await api.getPlaylistItems(pid);
+    for (const it of items || []) await api.deletePlaylistItem(pid, it.id);
+  }
+  const added = new Set();
+  for (const id of contentIds) {
+    const r = await api.addPlaylistItem(pid, typeof id === 'object' ? id : { content_id: id });
+    if (r && r.id != null) added.add(String(r.id));
+  }
+  // fresh9-2: the zone's own list may hold rows another editor left unpublished.
+  const holdBack = how === 'add' ? await askAboutWaiting(pid, added, ctx) : [];
+  const state = await publishOrSubmit(pid, { note: ctx.note || `From the Simple view: ${device.name} (${mz.zone.name || 'main zone'})`, holdBack });
+  if (!(mz.override && mz.override.playlist_id === pid)) await api.setDeviceZoneOverride(device.id, mz.zone.id, pid);
+  return { ok: true, review: state === 'review', zone: mz.zone.name || null };
 }
 
 async function useSameAs(device, playlist) {
@@ -834,7 +1002,7 @@ async function renderChange(container, presetId) {
         <button type="button" class="simple-screen" data-pick="${esc(d.id)}">
           <span class="simple-screen-shot">${d.screenshot_path ? `<img data-auth-src="${esc(screenshotUrl(d.id, d.screenshot_at || ''))}" alt="">` : '&#128250;'}</span>
           <span class="simple-screen-name">${esc(d.name)}</span>
-          <span class="simple-screen-status ${online(d) ? 'on' : 'off'}">${esc(online(d) ? t('simple.status.online') : t('simple.status.offline'))}</span>
+          <span class="simple-screen-status ${online(d) ? 'on' : 'off'}">${esc(statusLabel(d))}</span>
         </button>`).join('')}</div>` }));
     hydrateAuthImages(container, { eager: true });
     container.querySelectorAll('[data-pick]').forEach((b) => b.addEventListener('click', () => {
@@ -986,7 +1154,7 @@ async function renderUpload(container, presetIds = []) {
       body: `
         <div class="simple-checks">${devices.map((d) => `
           <label><input type="checkbox" value="${esc(d.id)}" checked> <span>${esc(d.name)}</span>
-          <small class="simple-screen-status ${online(d) ? 'on' : 'off'}">${esc(online(d) ? t('simple.status.online') : t('simple.status.offline'))}</small></label>`).join('')}</div>
+          <small class="simple-screen-status ${online(d) ? 'on' : 'off'}">${esc(statusLabel(d))}</small></label>`).join('')}</div>
         <div class="simple-choice" role="radiogroup" aria-label="${esc(t('simple.change.how_label'))}">
           <label><input type="radio" name="simpleHow" value="add" checked> <span><strong>${esc(t('simple.change.add'))}</strong><small>${esc(t('simple.change.add_desc'))}</small></span></label>
           <label><input type="radio" name="simpleHow" value="replace"> <span><strong>${esc(t('simple.change.replace'))}</strong><small>${esc(t('simple.change.replace_desc'))}</small></span></label>
@@ -1329,19 +1497,27 @@ function renderHelp(container) {
  * top bar of their own).
  */
 export function mountBackBar() {
-  if (document.getElementById('simpleBackBar')) return;
+  // Drawn again after a language switch, so its words follow the new language.
+  const old = document.getElementById('simpleBackBar');
+  if (old && old.dataset.lang === getLanguage()) return;
+  old?.remove();
   const app = document.getElementById('app');
   if (!app || !app.parentNode) return;
   const bar = document.createElement('div');
   bar.id = 'simpleBackBar';
   bar.className = 'simple-backbar';
+  bar.dataset.lang = getLanguage();
   bar.innerHTML = `
     <a href="#/" class="btn btn-secondary btn-sm">&larr; ${esc(t('simple.done.home'))}</a>
-    <div class="ui-mode-switch simple-switch" role="radiogroup" aria-label="${esc(t('simple.view_label'))}">
-      <button type="button" role="radio" aria-checked="true">${esc(t('nav.view_simple'))}</button>
-      <button type="button" role="radio" aria-checked="false" data-simple-mode="advanced">${esc(t('nav.view_advanced'))}</button>
+    <div class="simple-backbar-right">
+      <div class="ui-mode-switch simple-switch" role="radiogroup" aria-label="${esc(t('simple.view_label'))}">
+        <button type="button" role="radio" aria-checked="true">${esc(t('nav.view_simple'))}</button>
+        <button type="button" role="radio" aria-checked="false" data-simple-mode="advanced">${esc(t('nav.view_advanced'))}</button>
+      </div>
     </div>`;
+  bar.querySelector('.simple-backbar-right').appendChild(languageButtonEl('simpleBackLangBtn'));
   bar.querySelector('[data-simple-mode="advanced"]').addEventListener('click', () => setUiMode('advanced'));
+  bar.querySelector('#simpleBackLangBtn').addEventListener('click', () => openLanguageDialog({ returnFocusTo: 'simpleBackLangBtn' }));
   app.parentNode.insertBefore(bar, app);
 }
 

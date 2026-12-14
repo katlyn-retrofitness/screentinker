@@ -150,7 +150,7 @@ describe content rendering. They are informational, and shown to the operator in
 | `playback.image` | ✅ `ImageLoader` | ✅ | ✅ | ✅ | ✅ QML `Image`, decoded at surface size (e2e) | ✅ as Pi — shared engine |
 | `playback.widget` | ✅ WebView | ✅ iframe | ✅ iframe | ✅ iframe | ✅ `WebEngineView`, same-URL reuse like Android (e2e: clock widget in a zone) | ✅ as Pi — shared engine (`WebEngineView`) |
 | `playback.youtube` | ✅ WebView embed | ✅ IFrame API | ✅ iframe embed | ✅ IFrame API | ✅ Android's embed wrapper byte-for-byte, `screentinker.com` base; live mute via the IFrame API | ✅ as Pi — shared engine |
-| `playback.zones` | ✅ `ZoneManager` | ✅ | ✅ | ✅ | ✅ `ZoneRunner` — Android's rules incl. orphan→largest-zone fallback (e2e) | ✅ as Pi — shared engine |
+| `playback.zones` | ✅ `ZoneManager`; a zone item plays max(1, duration \|\| 10) s like the web player (`WallZones.slotMs`; was at least 3 s); zone video stall/error watchdog (`StreamHealth`, #673) | ✅ | ✅ | ✅ | ✅ `ZoneRunner` — Android's rules incl. orphan→largest-zone fallback (e2e); same item timing (`slot_ms`; was at least 3 s); a failed or frozen zone clip moves a rotating zone on and reconnects a lone one after 2/4/8/15/30 s (`logic/zone_health.py`, unit-tested; ❓ not yet on Pi hardware) | ✅ as Pi — shared engine |
 | zone overrides (#1094, no capability: server-side) | ✅ the zone's items arrive as ordinary `zone_id` items; campaign steps too | ✅ (browser e2e: the dashboard Zones card and the player) | ✅ zone items as usual; campaign steps too | ✅ as web | ✅ zone items as usual; campaign steps too | ✅ as Pi (shared engine) |
 | `layout.campaign` (3.0, [layouts-and-campaigns.md](layouts-and-campaigns.md) part 3) | ✅ `CampaignPlayer` through `ZoneManager`, short fade | ✅ `runCampaignStep`, 400 ms fade, next step preloaded; in a plain browser and in the webOS shell from webOS 5 (Chrome 68: 5.0 and 6.0 emulators played several cycles; on 4.0 the TV froze at the first switch to a full-screen video, so webOS 4 plays the simplified version); not inside the BrightSign / Vega / iOS shells | ✅ `js/campaign.js`: layout steps through `ZoneRenderer`, full-screen steps through `PlaylistPlayer.playStep` (AVPlay for a portrait clip), hard cut; zone plays and `layout_start` online only; an offline schedule plan plays the simplified version. vm tests (`tizen-campaign.test.js`); Tizen 4.0 and 7.0 emulators: 4 cycles each, zone video playing | ❌ simplified version | ✅ `player/campaign.py` + `logic/campaign.py` through the zone engine (`_enter_zones` / `ZoneRunner`); steps cut (no fade); every campaign item downloaded with the playlist; a full-screen clip plays to its end; a repeated layout keeps its zones running (#1094); `layout_start` and zone plays with `zone_id` + `layout_id` (online only). Unit + headless engine tests (`tests/test_campaign.py`), real `Main.qml` offscreen (PySide6 6.12); ❓ not yet on Pi hardware | ✅ as Pi (shared engine); ❓ not run on Windows |
 | `playback.wall_zones` | ✅ `WallZoneRenderer` — emulator: mid-hold join, clock-aligned timecodes, cold-boot restore | ✅ two-browser wall e2e (timeline, freeze, audio per zone, seam crop) | ✅ `WallZoneRenderer` — vm tests + headless Chrome smoke; ❓ not on a TV | ⚠️ declared (it is the web player) — not run on hardware; video is a hardware plane | ✅ `wallzones` mode — Xvfb scene runs on PySide6 6.11 and on Trixie's own Qt/PySide6 6.8.2 (container); ❓ not on Pi hardware | ✅ as Pi — shared engine; ❓ not run on Windows |
@@ -178,6 +178,17 @@ whose long edge is at most 960. What wipes there:
 
 Players that ignore zone transitions simply cut, so no capability gates them: the server sends
 the same payload either way.
+
+**Video to video changes (#1240).** How a full-screen change into a clip looks, per player:
+
+| | Android | Web player (browser, webOS) | Tizen | Pi / Windows |
+|---|---|---|---|---|
+| The clip coming in, during a transition | The default Crossfade (no dip to black) fades the held outgoing frame out over the clip, which is already playing. Any other effect wipes into the clip's first frame (extracted from the file), and the clip starts when the wipe lands, covered by that same frame until it renders (it used to show the outgoing frame again for a moment). A wipe that never draws hard-cuts after its length plus 1.5 s. | Plays through the wipe: the wipe draws its current frame each time (`runGlWipe` `live`). A device too slow to copy a frame in 30 ms holds that frame for the rest of the wipe. Where a video frame cannot be read (a hardware plane) a video change hard-cuts, as before. | Where the clip's picture can be read, it plays through the wipe. On the Tizen 4.0 and 7.0 emulators `<video>` is on a hardware plane and gives no picture, so a video change cuts as soon as the clip can show (about 200 to 300 ms) instead of about 800 ms of black | ✅ live snapshots of both slots (`TransitionRunner`) |
+| The wait before the change | Standard: the clip is prepared at the change, the outgoing frame is held meanwhile. "Images and videos": prepared ahead on the second player. | Standard: loaded at the change (the outgoing frame stays up). "Images and videos": loaded ahead in a hidden `<video>` (this was broken: every cached clip warmed that way failed and was skipped). | loaded at the change | Standard: loaded into the back slot at the change; "Images and videos": ahead |
+| What the transition leaves uncovered (a clip that does not fill the screen) | The screen's background colour (it was black during a wipe). The outgoing clip keeps the fit it was shown with, in the wipe and in the held frame (a cover clip used to get bars for the length of the change). | The screen's background colour (it was black during a wipe). | The screen's background colour (it was black during a wipe) | ❓ not checked |
+
+A letterbox that is the item's fit (contain on a screen of another shape) is expected, before,
+during and after the change; what changed is that the change itself adds nothing to it.
 
 `playback.bundle` is an uploaded HTML bundle (`.wgt` / `.zip`) played as a playlist item. It means
 the player can **mount** one — today that is the server's flattened single-document render at
@@ -251,6 +262,17 @@ came back with its headline, photo and a 24 MB background clip playing and loopi
 panel, and not on 4.0 (no storage API there, by design). Not yet: skipping a slide offline while something
 is missing (Android's `OfflineGate`), and clips over 32 MB stay on the network.
 
+**A clip that cannot load offline, Tizen (QA devices-p5-3).** A 4.0 panel holds no media (above), and
+an unreachable `src` raises no media error there, so a playlist video during an outage stayed black
+for its length plus the 5 s net. While the socket is down, a full-screen `<video>` that shows no
+progress for 5 s (no movement of `currentTime`, no new `readyState` high, no more buffered) is now
+skipped like any item that cannot play (`PlaylistPlayer._armVideoStallGuard`, the web player's
+`armVideoStallWatchdog` idea with an offline-only limit). Online, and for a held clip that plays,
+nothing changes. A clip in a rotating layout zone gets the same watcher (`stWatchVideoOffline`, shared
+by both, armed by `ZoneRenderer._armZoneVideoStallGuard`) and moves only its own zone on; a one-item
+zone has nothing to skip to and is left alone, and a suspended app never counts as a stall. vm test
+`tizen-video-offline-stall.test.js`; not run on a TV emulator.
+
 **Slide fonts on the web player (#972).** The page survives in the browser's HTTP cache and the media
 comes over `postMessage` (#948), but a framed slide's fonts never did: Chrome keys the HTTP cache by the
 requesting frame's origin too, and the slide's opaque origin is new on every load, so its `/fonts`
@@ -279,6 +301,18 @@ makes a VP9 copy of each uploaded non-WebM slide clip for that screen through th
 screen's `widget_media` and slide page. Only the native player declares it; every other player's
 slide engine plays H.264 and is unchanged. Tests: `video-variants-slide-webm.test.js`,
 `native/tests/test_slide_video_webm.py`.
+
+**AV1/VP9/HEVC videos as H.264 copies (#1174).** No player change is needed: for a screen whose
+"Play AV1/VP9/HEVC videos from an H.264 copy" setting is on, the payload names the server's H.264
+copy (file name and revision) once it is ready, which every player already loads. The Android player
+(not shipped yet) probes `MediaCodecList` at start and, when a decoder for AV1, VP9 or HEVC is
+missing, declares `playback.missing_video_codecs` and reports the list as `missing_video_codecs`, so
+such a box needs no setting. The web player does the same from `canPlayType` /
+`MediaSource.isTypeSupported` (not inside a BrightSign host or on Samsung SSSP, where video plays
+outside the page), and skips a clip that plays with no picture (videoWidth 0) as a broken one, with a
+`playback_error` device event. ProRes, DNxHD, CineForm and MPEG-1/2 get the copy on every screen.
+Details in [tv-safe-video.md](tv-safe-video.md). Tests: `video-variants-h264.test.js`,
+`video-variants-h264-route.test.js`, `qa9-codec-copies.test.js`, `qa9-fresh-video-codec-e2e.test.js`.
 
 **Slide element conditions ("show this element when").** No player code: the condition, the field
 values and the screen's zone travel in the slide page (`/api/widgets/:id/render?device=`), which
@@ -326,7 +360,7 @@ baselines must not claim it until a release that has it is fielded.
 | `display.power` | ⚠️ conditional. `screen_off` needs owner / device-admin FORCE_LOCK / accessibility; `screen_on` is a **wake lock**, which works anywhere — but only since `812e89f`. On the fielded build `screen_on` is a logged no-op, which is why the Android baseline no longer claims this | ❌ a browser tab cannot power a panel — the overlay only paints black | ✅ both halves on every build, no signing needed: `showScreenOff()` / `clearScreenOff()`, plus the real panel API where `STDeviceControl` finds one | ⚠️ needs `hasHost()`. Media teardown always blanks; ❓ **CEC is unverified** — our XT245 resolves `@brightsign/cec` while the kernel logs `failed to get cec clock` and the display never responds | ⚠️ always blanks (overlay, e2e) and mutes; the real power-down is layered — DSI `bl_power`, HDMI-CEC, `wlopm`/`xset dpms`. ❓ CEC/DPMS unverified on hardware | ⚠️ always blanks (overlay) and mutes; DDC/CI VCP D6 + SC_MONITORPOWER for the real power-down. ❓ monitor power-down unverified on hardware (the VM has no DDC) |
 | `display.resolution` | ❌ needs system/root | ❌ not addressable from a browser | ❌ no web-accessible mode setting on the TV profile | ⚠️ **declared but unreachable** — `st-bridge.js` exposes `setVideoMode`, the page never calls it, and no command maps to this capability | ❌ not declared | ❌ not declared |
 | `display.brightness` (per-window dim, Tier 0) | ✅ `set_brightness` → `setWindowBrightness`, no privilege needed | ❌ | ❌ | ❌ | ✅ black dim layer, capped at 90% (e2e) | ✅ as Pi — shared engine (black dim layer) |
-| Native video plane (per-display `native_video`, full-screen video at the output resolution) | ✅ opt-in: full-screen video on a SurfaceView instead of the TextureView (`NativeVideoPlane.kt`), so a 4K clip reaches a 4K panel on boxes whose UI renders at 1080p (Chromecast with Google TV: screen 3840x2160, UI 1920x1080). The image-as-video feature lets large still images on high-resolution Android outputs use an on-demand server-generated looping H.264 variant through that same native video plane. The server makes it with its own still-picture encoder (`server/lib/still-video`, Constrained Baseline, fitted to 3840x2160, no ffmpeg needed) in a separate process at the lowest CPU priority, one image at a time. Android downloads variants resumably into a revision-keyed local cache and plays the local file, not a network stream; the original still displays while a variant is unavailable and remains the playback fallback. Only when no view transform is in play: a rotated stage, a wall slice, a counter-turned clip, fisheye and audio items stay on the TextureView. On the plane: hard cut in and out (no wipe), screenshots show the video black. Layout zones are not covered (ZoneManager keeps TextureViews). ❓ hardware verification pending | ➖ the browser composes video itself | ➖ AVPlay is already the hardware plane | ➖ the video plane is already native | ➖ | ➖ |
+| Native video plane (per-display `native_video`, full-screen video at the output resolution) | ✅ opt-in: full-screen video on a SurfaceView instead of the TextureView (`NativeVideoPlane.kt`), so a 4K clip reaches a 4K panel on boxes whose UI renders at 1080p (Chromecast with Google TV: screen 3840x2160, UI 1920x1080). The image-as-video feature lets large still images on high-resolution Android outputs use an on-demand server-generated looping H.264 variant through that same native video plane. The server makes it with its own still-picture encoder (`server/lib/still-video`, Constrained Baseline, fitted to 3840x2160, no ffmpeg needed) in a separate process at the lowest CPU priority, one image at a time. Android downloads variants resumably into a revision-keyed local cache and plays the local file, not a network stream; the original still displays while a variant is unavailable and remains the playback fallback. Consecutive images share one decoder: on a decoder that can change size and is rated for 4K, the first image clip sizes it for 3840x2160 (`StillClipRenderers.kt`), and clips of the same size have the same SPS and PPS, so switching between those does not even reconfigure it. Only when no view transform is in play: a rotated stage, a wall slice, a counter-turned clip, fisheye and audio items stay on the TextureView. On the plane: hard cut in and out (no wipe), screenshots show the video black. Layout zones are not covered (ZoneManager keeps TextureViews). | ➖ the browser composes video itself | ➖ AVPlay is already the hardware plane | ➖ the video plane is already native | ➖ | ➖ |
 | Preload the next item (per-display `preload_mode`, docs/player-preload.md) | ✅ Standard = off (as before). `images`: next image decoded, next slide built in a hidden second WebView (its videos show the poster frame). `all`: also the next clip on the second ExoPlayer (`preloadVideo`). | ✅ Standard = images (as before). `off`: nothing ahead. `all`: also the next clip in a hidden `<video>` the boundary mounts as it is; not on a wall, in group sync, on Vega or where video plays natively (SSSP); offered on Samsung SSSP and Vega too, where `all` reports `images` | ➖ not offered | ✅ the web player, Standard = images: next image decoded and slide built ahead; `all` reports `images` (video plays natively, `BS.hasHost()`) | ✅ Standard = off (as before). `images`: the next image or slide loads in the main surface's back slot (`Surface.prepare`, the slide in hold). `all`: also the next clip, paused on its first frame. Full screen only: not on a wall, in group sync or zones | ✅ as Pi (shared engine) |
 
 ⚠️ `PlayerCapabilities.kt` **does not declare `display.brightness`**, though `MainActivity` handles
@@ -337,7 +371,7 @@ an un-updated one keeps via the baseline. See gap 2.
 
 | capability | Android | Web | Tizen | BrightSign | Raspberry Pi (native) | Windows (native) |
 |---|---|---|---|---|---|---|
-| `remote.screenshot` | ⚠️ `captureView` always (a real frame of the player's own view); full-screen only with accessibility or MediaProjection. Declared **only** for the full-screen path | ⚠️ canvas only — same-origin content, and the alpha probe rejects frames where no pixels arrived | ⚠️ `captureAndSend` captures **images only**; video and YouTube get an honest status card reading "Live preview unavailable for video / YouTube on Tizen" | ⚠️ `st-bridge.js` gates host framebuffer capture on **primary storage**; without a disk it falls back to canvas, which cannot read the video plane | ✅ `grabWindow()` — the whole scene incl. video and WebEngine, JPEG q40 ≤960 px (e2e) | ✅ as Pi — shared engine (`grabWindow()`) |
+| `remote.screenshot` | ⚠️ `captureView` always (a real frame of the player's own view); full-screen only with accessibility or MediaProjection. Declared **only** for the full-screen path | ⚠️ canvas only — same-origin content, and the alpha probe rejects frames where no pixels arrived | ⚠️ `captureAndSend` captures **images only**; anything else (video, YouTube, a slide, an alert card) gets an honest status card naming the item ("Playing: Emergency alert: <name>") and reading "Live preview unavailable for this item on Tizen" | ⚠️ `st-bridge.js` gates host framebuffer capture on **primary storage**; without a disk it falls back to canvas, which cannot read the video plane | ✅ `grabWindow()` — the whole scene incl. video and WebEngine, JPEG q40 ≤960 px (e2e) | ✅ as Pi — shared engine (`grabWindow()`) |
 | `remote.stream` | ✅ | ✅ 1fps | ✅ 1s interval over `captureAndSend`, so the same image-only limit | ⚠️ as web | ✅ Android pacing 350–1200 ms (e2e: 18 frames / 6 s) | ✅ as Pi — shared engine |
 | `remote.input` | ✅ `TouchInjector` — plain `dispatchTouchEvent`, no privilege | ✅ | ✅ `elementFromPoint().click()` + D-pad/volume keys | ✅ synthesised DOM events, needs no host | ✅ Qt mouse/key events into the player window; POWER/HOME/VOLUME mapped | ✅ as Pi — shared engine (Qt events into the player window) |
 | `remote.screen_share` (3.0, [screen-share.md](screen-share.md)) | ✅ `ScreenShareReceiver` (bundled libwebrtc) into a TextureView; capture shows the share; ❓ device run | ✅ in a browser and the iOS app; withheld in the webOS / Vega shells | ⚠️ Tizen 10+ only (Samsung's spec); capture is an honest card; ❓ hardware run | ❌ WebRTC behind `camera_enabled`, undocumented for receive — withheld | ✅ the server's receiver in the QtWebEngine RTC page (page run in Chromium e2e); ❓ Pi run, VP8/VP9 software decode | ✅ as Pi (macOS too) |
@@ -348,7 +382,7 @@ an un-updated one keeps via the baseline. See gap 2.
 |---|---|---|---|---|---|---|
 | `system.restart_player` | ✅ `launch` / `refresh` | ✅ `location.reload()` | ✅ `location.reload()` via `STDeviceControl` | ⚠️ needs `hasHost()` so the host rebuilds the widget. **A page-initiated reload does not reliably bring an roHtmlWidget back** — that darkened a customer's panel on 2026-07-28, which is why neither `st-bridge.js` nor the baseline offers this without a host | ✅ `refresh` reconnects and re-pulls; `launch` raises the window | ✅ as Pi — shared engine |
 | `system.reboot` | ⚠️ **device owner only** (`STPolicy.reboot()`). Off-owner it degrades to an accessibility power *dialog*, which needs someone at the screen | ❌ a browser tab cannot reboot its host | ⚠️ only on a **partner-signed** panel where `STDeviceControl.capabilities().reboot` is true | ⚠️ `RebootSystem()` via the host | ✅ via the root helper (`st-helper reboot/poweroff`), declared only when it is installed | ✅ helper verb `reboot` — verified in the Win11 VM: reboot, auto-logon, watchdog, back online unattended |
-| `system.self_update` | ✅ APK OTA (`UpdateChecker`), and `update` forces a check | ❌ the server deploys the player; there is nothing for it to update | ❌ a `.wgt` is installed by the panel, not the app | 💀 **for the dashboard button.** The host really does self-update — `autorun.brs` polls `CheckPackageUpdate` every `PKG_CHECK_MS` — but that is a host-side poll on a socket it is not listening to. The page declares `system.self_update` behind `hasHost()`, the dashboard renders "Force update", and `index.html` has **no `update` branch at all**. See gap 3 | ✅ 30-min poll + `update`; the root helper re-verifies the .deb's sha256 against the server in the root-owned `/etc` config before apt runs it (a forged `screentinker-pi` package is refused); a `block_uninstall` hold is lifted for the upgrade and restored. Verified 2.2.3→2.2.4 on Trixie arm64, automatic and dashboard-triggered | ✅ `update` + 30-min poll → download → helper re-verifies sha256 with the admin-configured server → silent install; 2.2.3→2.2.4 verified in the VM |
+| `system.self_update` | ✅ APK OTA (`UpdateChecker`), and `update` forces a check. An APK signed by another key than the installed app is reported (`device:ota-status` `ota_failure: signature_mismatch`, and the Force update log line older players send) and shown on the device page and the Screens card until the screen runs that version (#1167, `server/lib/apk-ota-failure.js`). The device page also marks an app behind the served APK (#1165) | ❌ the server deploys the player; there is nothing for it to update | ❌ a `.wgt` is installed by the panel, not the app | 💀 **for the dashboard button.** The host really does self-update — `autorun.brs` polls `CheckPackageUpdate` every `PKG_CHECK_MS` — but that is a host-side poll on a socket it is not listening to. The page declares `system.self_update` behind `hasHost()`, the dashboard renders "Force update", and `index.html` has **no `update` branch at all**. See gap 3 | ✅ 30-min poll + `update`; the root helper re-verifies the .deb's sha256 against the server in the root-owned `/etc` config before apt runs it (a forged `screentinker-pi` package is refused); a `block_uninstall` hold is lifted for the upgrade and restored. Verified 2.2.3→2.2.4 on Trixie arm64, automatic and dashboard-triggered | ✅ `update` + 30-min poll → download → helper re-verifies sha256 with the admin-configured server → silent install; 2.2.3→2.2.4 verified in the VM |
 | `system.os_update` | ❌ the OS is the TV vendor's | ❌ | ❌ | ❌ | ✅ `device:os-health` report (pending and security OS updates, reboot needed, under-voltage/throttling, last upgrade) every 6 h and on `os_health_check`; `os_update` installs through the root helper (`os-upgrade security\|all`, `apt-get upgrade --with-new-pkgs`, never a removal) and reboots only if needed. Scheduled per screen, group or workspace (lib/device-health.js) | ❌ Windows Update manages the OS |
 | `system.os_health` (report only) | ✅ `device:os-health` 90 s after registering, every 6 h and on `os_health_check` (telemetry/OsHealth.kt): the security patch date (warns past 6 months, error past 12) and, as device owner on Android 8+, a pending system update. Installs nothing | ❌ | ❌ | ❌ | ✅ via `system.os_update` (Check now takes either) | ✅ pending Windows updates by KB number, security first, Defender definitions left out; reboot pending (registry). Windows Update / WSUS / Intune install; the player never does |
 
@@ -378,6 +412,61 @@ decline these explicitly and in writing in their own capability modules.
 | `offline.cache` | ✅ `ContentCache` + `DownloadCoordinator`, resumable (Range/If-Range), revision-keyed | ✅ service worker, resumable chunked prefetch, revision-keyed; declared only when a worker is genuinely **controlling** the page | ⚠️ `js/media-cache.js` caches media to `wgt-private` — **new at HEAD**, absent from the fielded build, and declared at runtime only where the platform grants storage | ❓ **unverified.** See gap 4 | ✅ Android's cache rules — resumable Range/If-Range, revision sidecars, READY-then-USABLE; cold start from the cached playlist before the network | ✅ as Pi — shared engine |
 
 ---
+
+## Proof of play: the rules every player follows
+
+What a screen played reaches Reports as `play_logs` rows, from `device:play-event` messages
+(`play_start`, `play_end`). The web player, Android and Tizen follow the same rules (QA pass 6,
+devices-p6-1 to p6-5):
+
+- **One row per showing, always closed.** The open play ends before the next one starts, even when
+  the next item is the same one coming round again (a one-item playlist on Android used to open a
+  new row each loop and close none).
+- **A multi-zone layout records per zone.** Each zone sends its own `play_start` / `play_end` with
+  `zone_id` (and `layout_id` in a campaign layout step); there is no whole-screen row for a zoned
+  screen. Every open zone play ends when the stage is torn down. Zone plays are sent live only (the
+  offline queue pairs one full-screen start with one end). Wall followers record nothing (the leader
+  does).
+- **An item that loops in place still logs each loop.** A zone holding one item, and on Tizen a
+  one-item full-screen playlist, ends its play and starts a new one once per slot
+  (`max(1, duration_sec || 10)` seconds). Without it the one row stayed open and the server's
+  stale-play sweep closed it at the item's length + 60 s with `completed = 0`.
+- **A campaign ends what it starts** (QA pass 7 devices-p7-1, p7-2). Its zones follow the two
+  rules above (Tizen through `ZoneRenderer._zoneLogShow` with `campaignLog`, the web player through
+  `zoneLogShow` with the zone's `rotates` flag, Android through `ZonePlayLog`), so a one-item zone
+  logs one closed row per loop. The step leaving the screen ends its rows before the next step's
+  start: its zone or full-screen plays, and its layout row with `layout_end` (`layout_id`). The
+  same at a step that keeps the stage (#1094), at the idle screen and when the campaign stops
+  (web `campaignEndLayout`, Tizen `CampaignPlayer.endLayout`, Android `CampaignStepLog`).
+- **No loop row at the step end** (QA pass 8 devices-p8-1). A step's zones render after the fade,
+  so a one-item zone's last loop can fall a few ms before the step ends. Android ends the zones'
+  plays and cancels their loop timers at the step end, before the fade, and holds a loop tick that
+  falls within 500 ms of the step end (`ZonePlayLog.loopDeferMs`), so a 30 s step of a 10 s item
+  logs three rows, not three and a 0-1 s one.
+- **Started offline, ended online.** The item on screen when the socket comes back has no row on
+  the server (its start was offline), so its end queues it whole with its real start and flushes,
+  instead of sending a bare `play_end` that closes nothing (QA pass 7 devices-p7-4: web
+  `nextItem`, Tizen `player.onPlayEvent` in `app.js`, Android `OfflinePlayEnd`).
+- **The backlog belongs to its pairing.** Reset, a change of server and a lost identity drop the
+  offline play queue with the schedule plan (#825), so it is never replayed under another device
+  identity (Tizen `clearOfflinePlays`). The server writes no backfill for a device with no
+  workspace (an unpaired one): it acks the batch with `written: 0, unpaired: true` (devices-p7-5).
+- **The name** (`content_name`) is the filename, else `widget_name`, `name` or `title`; an emergency
+  alert card reads "Emergency alert: <name>", where <name> is the alert's headline when the card
+  carries one (`alert_headline`, the most severe live alert's, set by `lib/cap/feeds.js` `cardItem`),
+  else its `widget_name` (the feed or hook name); else the widget type or MIME type, else "content";
+  never a stream address. The native Pi player's `display_name` rule, on Android in `PlayName.kt`,
+  on Tizen in `stPlayName` and in the web player in `playItemName`.
+
+On the server (`ws/deviceSocket.js`, `lib/play-throttle.js`, `lib/play-backfill.js`):
+
+- **The throttle is per item and zone.** The same item in the same zone of one screen opens at most
+  one row per 2 s, and a zone opens at most 4 rows per 2 s whatever the items, which bounds a runaway
+  0-second playlist. A different item is not dropped: an emergency alert that cuts in a second after
+  an item started gets its row (the throttle used to be per device and dropped it).
+- **The stale-play sweep is for lost ends only.** It closes a row still open past the item's length +
+  60 s (1 hour for an item with no stored length) with `completed = 0`. A player that follows the
+  rules above never leaves a row open that long while the item is on screen.
 
 ## Emergency alerts cut in
 

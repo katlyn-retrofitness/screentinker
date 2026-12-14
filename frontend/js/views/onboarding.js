@@ -55,9 +55,10 @@ function getSteps(addMode = false) {
           <div style="font-size:28px">&#128187;</div>
           <div style="flex:1 1 200px;min-width:0">
             <div style="font-weight:600;font-size:14px">${t('onboarding.step.player.try_browser_title')}</div>
-            <div style="font-size:12px;color:var(--text-muted);margin-top:2px">${t('onboarding.step.player.try_browser_desc')}</div>
+            <div style="font-size:12px;color:var(--text-muted);margin-top:2px">${t('onboarding.step.player.try_browser_desc_auto')}</div>
           </div>
-          <a href="/player" target="_blank" rel="noopener" class="btn btn-primary btn-sm" style="white-space:nowrap;margin-left:auto">${t('onboarding.step.player.try_browser_btn')}</a>
+          <!-- hands-3: data-browser-player opens a web player that pairs itself (openBrowserPlayer). -->
+          <a href="/player" target="_blank" rel="noopener" data-browser-player class="btn btn-primary btn-sm" style="white-space:nowrap;margin-left:auto">${t('onboarding.step.player.try_browser_btn')}</a>
         </div>
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px">
           <a href="/download/apk" style="background:var(--bg-input);border:1px solid var(--border);border-radius:8px;padding:16px;text-align:center;text-decoration:none;color:var(--text-primary)">
@@ -65,7 +66,7 @@ function getSteps(addMode = false) {
             <div style="font-weight:600;font-size:14px">${t('onboarding.step.player.android_label')}</div>
             <div style="font-size:11px;color:var(--text-muted);margin-top:4px">${t('onboarding.step.player.android_desc')}</div>
           </a>
-          <a href="/player" target="_blank" style="background:var(--bg-input);border:1px solid var(--border);border-radius:8px;padding:16px;text-align:center;text-decoration:none;color:var(--text-primary)">
+          <a href="/player" target="_blank" rel="noopener" data-browser-player style="background:var(--bg-input);border:1px solid var(--border);border-radius:8px;padding:16px;text-align:center;text-decoration:none;color:var(--text-primary)">
             <div style="font-size:32px;margin-bottom:8px">&#127760;</div>
             <div style="font-weight:600;font-size:14px">${t('onboarding.step.player.web_label')}</div>
             <div style="font-size:11px;color:var(--text-muted);margin-top:4px">${t('onboarding.step.player.web_desc')}</div>
@@ -95,6 +96,12 @@ function getSteps(addMode = false) {
         <div style="text-align:center">
           <input type="text" id="onboardDeviceName" placeholder="${t('onboarding.step.pair.name_placeholder')}"
             style="max-width:240px;width:100%;padding:10px;background:var(--bg-input);border:1px solid var(--border);border-radius:8px;color:var(--text-primary);font-size:14px;text-align:center">
+        </div>
+        <!-- QA pass 7 verify7-4: "Takes the place of", filled with the waiting imported screens (fillReplaces). -->
+        <div id="onboardReplacesWrap" style="display:none;max-width:340px;margin:16px auto 0;text-align:left">
+          <label for="onboardReplaces" style="display:block;font-size:13px;color:var(--text-secondary);margin-bottom:4px">${t('add_display.replaces_label')}</label>
+          <select id="onboardReplaces" class="input" style="width:100%"></select>
+          <span style="display:block;font-size:11px;color:var(--text-muted);margin-top:4px">${t('add_display.replaces_hint')}</span>
         </div>
         <!--
           #313 — the same escape hatch the dashboard's Add Display dialog offers, because this is
@@ -220,10 +227,22 @@ function getSteps(addMode = false) {
   return [steps[0], importStep, ...steps.slice(1)];
 }
 
-export function render(container, { mode = 'first' } = {}) {
+export function render(container, { mode = 'first', replaces = null } = {}) {
   // 'add': Simple view's Add screen — the first-run guide for screen two, three... (#/add-screen).
   const addMode = mode === 'add';
+  /*
+   * QA pass 7 verify7-4: imported screens waiting for a player (GET /devices waiting_for_player).
+   * The pairing step offers them under "Takes the place of", as the Advanced Add screen dialog does;
+   * Simple view's "Pair a player" opens the guide with one picked (#/add-screen?replaces=<id>).
+   */
+  let waitingScreens = [];
+  let replacesChoice = typeof replaces === 'string' ? replaces : '';
+  const waitingLoaded = api.getDevices()
+    .then((list) => { waitingScreens = (Array.isArray(list) ? list : []).filter((d) => d && d.waiting_for_player); })
+    .catch(() => { waitingScreens = []; });
   let currentStep = 0;
+  // "Pair a player" on a waiting screen opens the guide on its pairing step: the player is running.
+  if (addMode && replacesChoice) currentStep = Math.max(0, getSteps(true).findIndex((st) => st.action === 'pair'));
   /*
    * Work that finishes later (an upload or "Use sample", a stock photo, "Show the same as another
    * screen") advances the guide only if it is still on the step it started from. Each of them used to
@@ -250,8 +269,9 @@ export function render(container, { mode = 'first' } = {}) {
     try { await work(from); } finally { filling = false; }
   }
   let pairedDeviceId = null;
-  let assignedPlaylistId = null;   // whatever the upload step put on this device, if anything
+  let assignedPlaylistId = null;   // what this device plays now: the upload step's playlist, or the one a replaced screen handed over
   let createdPlayerUrl = null;     // #313: set once a no-storage display has been created here
+  let browserPlayerKey = null;     // hands-3: the enrolment key of the web player this guide opened here (paired already)
   let sentForReview = false;       // 3.0: the content went to the review queue, not to the screen
   // Playlists in this workspace that have NEVER been published, from the picker's own fetch.
   // Assigning one of these without publishing hands the screen an empty list (see publish()).
@@ -301,6 +321,44 @@ export function render(container, { mode = 'first' } = {}) {
     window.location.reload();
   }
 
+  /*
+   * hands-3: "Open the web player" opens it in THIS browser, so there is no reason to make the person
+   * read its six-digit code off one tab and type it into another. The display is created here (POST
+   * /devices/web-player, the #313 route) and the tab opens on its ?k= link, which pairs it by itself;
+   * the guide then skips the pairing step. The code path stays for real TVs.
+   *
+   * The tab is opened FIRST, inside the click, and pointed at the link once the server answers: a
+   * window.open after an await is a popup the browser blocks. If the display cannot be made (a plan
+   * limit, a viewer seat, an old server), the tab shows the ordinary pairing code instead, as before.
+   */
+  async function openBrowserPlayer(e) {
+    if (e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return; // a middle-click etc. keeps the plain link
+    e.preventDefault();
+    const from = currentStep;
+    if (browserPlayerKey) { window.open('/player?k=' + encodeURIComponent(browserPlayerKey), '_blank', 'noopener'); return; }
+    const tab = window.open('', '_blank');
+    if (!tab) { window.open('/player', '_blank', 'noopener'); return; }
+    try { tab.opener = null; } catch { /* already detached */ }
+    try {
+      const r = await api.createWebPlayerDisplay();
+      if (!r || !r.enrol_key || !r.device) throw new Error('no player link');
+      // The same link as r.player_url, built here from a fixed path and the key rather than trusting
+      // a URL from the reply into a navigation (and on this page's origin, whatever Host the server saw).
+      browserPlayerKey = r.enrol_key;
+      pairedDeviceId = r.device.id;
+      tab.location.href = '/player?k=' + encodeURIComponent(r.enrol_key);
+      showToast(t('onboarding.toast.browser_paired'), 'success');
+      // Straight on to "what should it show": the pairing step has nothing left to ask.
+      if (currentStep === from) {
+        const steps = getSteps(addMode);
+        const upload = steps.findIndex((st) => st.action === 'upload');
+        if (upload > currentStep) { currentStep = upload; renderStep(); }
+      }
+    } catch (err) {
+      tab.location.href = '/player';
+    }
+  }
+
   function renderStep() {
     cleanupMigrate();
     const STEPS = getSteps(addMode);
@@ -340,6 +398,7 @@ export function render(container, { mode = 'first' } = {}) {
     document.getElementById('prevBtn')?.addEventListener('click', () => { currentStep--; renderStep(); });
     document.getElementById('skipBtn')?.addEventListener('click', () => finish('skip'));
     document.getElementById('nextBtn')?.addEventListener('click', handleNext);
+    container.querySelectorAll('[data-browser-player]').forEach((a) => a.addEventListener('click', openBrowserPlayer));
 
     if (step.action === 'import') {
       const advance = () => { if (currentStep === STEPS.indexOf(step)) { currentStep++; renderStep(); } };
@@ -363,7 +422,28 @@ export function render(container, { mode = 'first' } = {}) {
         if (intro) intro.textContent = noStorage ? t('add_display.intro_no_storage') : t('onboarding.step.pair.intro');
         if (nextBtn) nextBtn.textContent = noStorage ? t('add_display.create_btn') : t('onboarding.pair_display');
       };
-      box?.addEventListener('change', sync);
+      const replacesWrap = document.getElementById('onboardReplacesWrap');
+      const replacesSel = document.getElementById('onboardReplaces');
+      // Options are built as elements, so a screen's name is text.
+      const fillReplaces = () => {
+        if (!replacesSel || !replacesWrap) return;
+        replacesSel.textContent = '';
+        const none = document.createElement('option');
+        none.value = '';
+        none.textContent = t('add_display.replaces_none');
+        replacesSel.appendChild(none);
+        for (const d of waitingScreens) {
+          const o = document.createElement('option');
+          o.value = d.id;
+          o.textContent = d.name || d.id;
+          replacesSel.appendChild(o);
+        }
+        replacesSel.value = waitingScreens.some((d) => d.id === replacesChoice) ? replacesChoice : '';
+        replacesWrap.style.display = waitingScreens.length && !box?.checked && !browserPlayerKey ? '' : 'none';
+      };
+      replacesSel?.addEventListener('change', () => { replacesChoice = replacesSel.value; });
+      waitingLoaded.then(() => { if (document.contains(replacesSel)) fillReplaces(); });
+      box?.addEventListener('change', () => { sync(); fillReplaces(); });
       sync();
 
       // A refusal ("No device found with that pairing code") answers the code that was sent, not
@@ -373,6 +453,16 @@ export function render(container, { mode = 'first' } = {}) {
         if (status) status.textContent = '';
       });
 
+      // hands-3: the web player this guide opened is paired already (Back from the next step lands
+      // here): nothing to type, so the form is put away and Next just continues.
+      if (browserPlayerKey) {
+        if (codeWrap) codeWrap.style.display = 'none';
+        document.getElementById('onboardNoStorageWrap').style.display = 'none';
+        const nameEl = document.getElementById('onboardDeviceName');
+        if (nameEl && nameEl.parentElement) nameEl.parentElement.style.display = 'none';
+        if (intro) intro.textContent = t('onboarding.step.pair.browser_paired');
+        if (nextBtn) nextBtn.textContent = t('onboarding.next');
+      }
       // A display created earlier in this wizard: show its URL again rather than the form, so
       // stepping Back and forward does not lose the one thing the operator came away with.
       if (createdPlayerUrl && urlWrap) {
@@ -496,6 +586,7 @@ export function render(container, { mode = 'first' } = {}) {
     const step = STEPS[currentStep];
 
     if (step.action === 'pair') {
+      if (browserPlayerKey) { advanceFrom(from); return; } // hands-3: paired when it was opened
       const code = document.getElementById('onboardPairingCode')?.value.trim();
       const name = document.getElementById('onboardDeviceName')?.value.trim();
       const status = document.getElementById('onboardPairStatus');
@@ -544,7 +635,10 @@ export function render(container, { mode = 'first' } = {}) {
       let data;
       try {
         if (status) status.textContent = t('onboarding.toast.pairing');
-        data = await api.pairDevice(code, name || undefined);
+        const rep = document.getElementById('onboardReplacesWrap')?.style.display !== 'none'
+          ? (document.getElementById('onboardReplaces')?.value || '') : '';
+        data = await api.pairDevice(code, name || undefined, rep ? { replaces_device_id: rep } : undefined);
+        if (rep) { waitingScreens = waitingScreens.filter((d) => d.id !== rep); replacesChoice = ''; }
       } catch (err) {
         // A plan limit is answered by the upgrade prompt (plan-nudges.js); the step does not repeat it.
         if (err.planPromptShown) { if (status) status.textContent = ''; return; }
@@ -553,7 +647,18 @@ export function render(container, { mode = 'first' } = {}) {
         return;
       }
       pairedDeviceId = data.id;
-      showToast(t('onboarding.toast.paired'), 'success');
+      showToast(t(data && data.replaced_device_id ? 'dashboard.toast.display_replaced' : 'onboarding.toast.paired'), 'success');
+      /*
+       * QA pass 8 verify8-1: a player that took a screen's place took its playlist too (the answer
+       * carries it). That is what this screen plays now, so the last step preselects it, and the
+       * upload step, which would offer to fill a screen that is already filled, is skipped. Back from
+       * the last step still reaches it, for someone who wants to show something else.
+       */
+      if (data && data.replaced_device_id && data.playlist_id) {
+        assignedPlaylistId = data.playlist_id;
+        if (currentStep === from) { currentStep = getSteps(addMode).length - 1; renderStep(); }
+        return;
+      }
       advanceFrom(from);
       return;
     }
@@ -700,6 +805,7 @@ export function render(container, { mode = 'first' } = {}) {
     };
     if (text) text.textContent = t('onboarding.toast.uploaded_assigning');
 
+    let placedOn = null;   // only the playlist these items went into is published below, never one a replaced screen brought
     if (pairedDeviceId) {
       for (const content of items) {
         if (!content || !content.id) continue;
@@ -708,19 +814,19 @@ export function render(container, { mode = 'first' } = {}) {
           const r = await api.addAssignment(pairedDeviceId, { content_id: content.id });
           // The created item names the playlist this device just got, so the last step can
           // preselect it: "keep what is already playing" must be the default there.
-          if (r && r.playlist_id) assignedPlaylistId = r.playlist_id;
+          if (r && r.playlist_id) assignedPlaylistId = placedOn = r.playlist_id;
         } catch { /* one refused item must not strand the rest */ }
       }
     }
 
     // The adds above only mark the playlist a draft. Publish it, or the screen stays blank behind a
     // success message.
-    const published = await publish(assignedPlaylistId);
+    const published = await publish(placedOn);
     if (!published.ok) return fail(published.error || t('onboarding.toast.publish_failed'));
 
     showToast(published.review ? t('onboarding.toast.sent_for_review')
       : items.length > 1 ? t('onboarding.toast.content_assigned_n', { n: items.length }) : t('onboarding.toast.content_assigned'), 'success');
-    if (assignedPlaylistId && !published.review) api.trackEvent('first_publish', { from: 'onboarding', items: items.length });
+    if (placedOn && !published.review) api.trackEvent('first_publish', { from: 'onboarding', items: items.length });
     advanceFrom(from);
   }
 

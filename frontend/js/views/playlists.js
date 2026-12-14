@@ -4,6 +4,8 @@ import { showToast } from '../components/toast.js';
 import { esc, hydrateAuthImages, canWrite, readOnlyNote } from '../utils.js';
 import { openContentPicker } from '../components/content-picker.js';
 import { t, tn } from '../i18n.js';
+import { confirmDialog, promptDialog } from '../components/library/dialog.js';
+import { dismissable } from '../components/transient-overlay.js';
 import { frameDeviceOutput, displayAspectRatio } from '../lib/device-frame.js';
 import { renderApprovalBar, approvalSettings } from '../components/approval-actions.js';
 import { openSmartRulesModal, rulesSummary, loadFolders, DEFAULT_RULES, onThisDayNotes, memoryLabel } from '../components/smart-rules.js';
@@ -110,6 +112,9 @@ let currentPlaylistItems = [];
  * 'fill' is a store's content for one local slot: limits, meters, no nesting / repeat / order.
  */
 let corpEditor = null;
+// A workspace viewer, or a non-admin on an admin-only playlist (#714): the item rows render without
+// the controls the server would refuse (set by renderDetailContent before the rows are drawn).
+let itemsReadOnly = false;
 let selectedItemIds = new Set();
 let selectAnchorId = null;
 const CLIP_KEY = 'st.playlistClipboard';
@@ -333,6 +338,7 @@ function showCreateModal(prefill = {}) {
     </div>
   `;
   document.body.appendChild(modal);
+  dismissable(modal, () => modal.remove());
 
   const nameInput = document.getElementById('newPlaylistName');
   // Back from the rules step (Cancel there) the operator's typing is restored, not thrown away.
@@ -585,6 +591,7 @@ function renderDetailContent(container, playlist) {
   // hides the controls that would answer 403 (same approach as the workspace read-only member below).
   const adminCanLock = canWrite('admin');
   const lockedForMe = !!playlist.admin_locked && !adminCanLock;
+  itemsReadOnly = !canWrite() || lockedForMe;
   const prev = corpEditor && corpEditor.playlistId === playlist.id ? corpEditor : null;
   corpEditor = corpMode ? { ...(prev || {}), mode: corpMode, playlistId: playlist.id, slots: (prev && prev.slots) || new Map() } : null;
 
@@ -644,7 +651,7 @@ function renderDetailContent(container, playlist) {
     
     <!-- #319: reordering was one-step-at-a-time only. A playlist of 160 photos spanning several
          screens made "put these in filename order" a manual, error-prone job. -->
-    <div id="playlistSortBar" style="display:none;align-items:center;gap:8px;margin-bottom:10px">
+    <div id="playlistSortBar" style="display:none;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
       <span style="font-size:13px;color:var(--text-muted)">${t('playlist.sort_label')}</span>
       <select id="playlistSort" class="input" style="width:auto;background:var(--bg-input)">
         <option value="">${t('playlist.sort.manual')}</option>
@@ -722,7 +729,7 @@ function renderDetailContent(container, playlist) {
   const discardBtn = document.getElementById('discardDraftBtn');
   if (discardBtn) {
     discardBtn.addEventListener('click', async () => {
-      if (!confirm(t('playlist.confirm_discard_draft'))) return;
+      if (!(await confirmDialog({ message: t('playlist.confirm_discard_draft'), danger: true }))) return;
       try {
         const updated = await api.discardPlaylistDraft(playlist.id);
         showToast(t('playlist.toast.draft_discarded'));
@@ -737,7 +744,7 @@ function renderDetailContent(container, playlist) {
   // without the buttons the server would refuse. (adminLockBtn stays: it is only rendered for admins.)
   if (!canWrite() || lockedForMe) ['publishBtn', 'discardDraftBtn', 'deletePlaylistBtn', 'editRulesBtn', 'addLayoutItemBtn', 'addSlotBtn', 'addHoldBtn', 'addItemBtn'].forEach((id) => { const el = document.getElementById(id); if (el) el.hidden = true; });
   // #714: rename/description are inline edits; don't offer them on a playlist this user can't change.
-  if (!lockedForMe) {
+  if (!itemsReadOnly) {
     document.getElementById('playlistTitle').addEventListener('click', () => inlineEdit(playlist, 'name'));
     document.getElementById('playlistDesc').addEventListener('click', () => inlineEdit(playlist, 'description'));
   } else {
@@ -818,7 +825,9 @@ function renderDetailContent(container, playlist) {
       refreshAfterMutation();
       showToast(t('playlist.toast.sorted'), 'success');
     } catch (err) {
-      showToast(err.message, 'error');
+      // A stale list (another tab changed the playlist) is re-read and said, as the arrows and drag
+      // do (QA verify6-6); without it every Apply failed the same way on the cached list.
+      await reorderFailed(err);
     } finally {
       btn.disabled = false;
     }
@@ -905,7 +914,7 @@ function renderDetailContent(container, playlist) {
     return;
   }
   document.getElementById('deletePlaylistBtn').addEventListener('click', async () => {
-    if (!confirm(t('playlist.confirm_delete', { name: playlist.name }))) return;
+    if (!(await confirmDialog({ message: t('playlist.confirm_delete', { name: playlist.name }), danger: true }))) return;
     try {
       await api.deletePlaylist(playlist.id);
       showToast(t('playlist.toast.deleted'));
@@ -1319,7 +1328,7 @@ async function handleSelection(act) {
     const enabledCount = currentPlaylistItems.filter((it) => it.enabled !== 0).length;
     const deactivatingEnabled = rows.filter((it) => it.enabled !== 0).length;
     if (deactivatingEnabled >= enabledCount && enabledCount > 0
-        && !confirm(t('playlist.bulk.deactivate_all_warn'))) return;
+        && !(await confirmDialog({ message: t('playlist.bulk.deactivate_all_warn'), danger: true }))) return;
     const r = await runSelection({ action: 'enabled', ids, enabled: 0 });
     if (r) showToast(t('playlist.bulk.updated').replace('{n}', r.updated || ids.length));
     return;
@@ -1335,7 +1344,7 @@ async function handleSelection(act) {
     return;
   }
   if (act === 'duration') {
-    const raw = prompt(t('playlist.bulk.duration'), rows[0] && rows[0].duration_sec || 10);
+    const raw = await promptDialog({ label: t('playlist.bulk.duration'), value: rows[0] && rows[0].duration_sec || 10 });
     if (raw == null) return;
     const d = parseInt(raw, 10);
     if (!d || d < 1) return;
@@ -1344,7 +1353,7 @@ async function handleSelection(act) {
     return;
   }
   if (act === 'weight') {
-    const raw = prompt(t('playlist.bulk.weight'), (rows[0] && rows[0].weight) || 1);
+    const raw = await promptDialog({ label: t('playlist.bulk.weight'), value: (rows[0] && rows[0].weight) || 1 });
     if (raw == null) return;
     let w = parseInt(raw, 10);
     if (!w || w < 1) return;
@@ -1354,9 +1363,9 @@ async function handleSelection(act) {
     return;
   }
   if (act === 'window') {
-    const from = prompt(t('playlist.play_from'), (rows[0] && rows[0].play_from) || '');
+    const from = await promptDialog({ label: t('playlist.play_from'), value: (rows[0] && rows[0].play_from) || '' });
     if (from == null) return;
-    const until = prompt(t('playlist.play_until'), (rows[0] && rows[0].play_until) || '');
+    const until = await promptDialog({ label: t('playlist.play_until'), value: (rows[0] && rows[0].play_until) || '' });
     if (until == null) return;
     return runSelection({ action: 'play_window', ids, play_from: from || null, play_until: until || null });
   }
@@ -1554,7 +1563,7 @@ function renderItems(items) {
   const sortBar = document.getElementById('playlistSortBar');
   // Head office's playlist, for someone who can't change it: no sort/order/selection tools (§7.9).
   const corpReadOnly = corpIsReadOnly();
-  if (sortBar) sortBar.style.display = items.length && !corpReadOnly ? 'flex' : 'none';
+  if (sortBar) sortBar.style.display = items.length && !corpReadOnly && !itemsReadOnly ? 'flex' : 'none';
   paintSelectBar();
 
   if (!items.length) {
@@ -1572,7 +1581,7 @@ function renderItems(items) {
   const campaignZones = campaignZoneOptions(items);
   itemsEl.innerHTML = items.map((item, i) => item.slot_id ? slotRowHtml(item, i, items.length) : `
     <div class="playlist-item" data-item-id="${item.id}" data-index="${i}" draggable="true" style="background:var(--bg-card);border:1px solid ${selectedItemIds.has(String(item.id)) ? 'var(--accent, #3B82F6)' : 'var(--border)'};border-radius:var(--radius);padding:12px 16px;display:flex;align-items:center;gap:12px;cursor:grab;transition:border-color 0.15s;${item.enabled === 0 ? 'opacity:0.55' : ''}">
-      <input type="checkbox" class="item-select" data-item-id="${item.id}" data-index="${i}" ${selectedItemIds.has(String(item.id)) ? 'checked' : ''} style="flex-shrink:0" onclick="event.stopPropagation()">
+      <input type="checkbox" class="item-select" data-item-id="${item.id}" data-index="${i}" ${selectedItemIds.has(String(item.id)) ? 'checked' : ''} style="flex-shrink:0">
       <div style="color:var(--text-muted);font-size:12px;min-width:24px;text-align:center;user-select:none">${i + 1}</div>
       <div style="width:48px;height:36px;border-radius:4px;overflow:hidden;background:var(--bg-input);flex-shrink:0;display:flex;align-items:center;justify-content:center">
         ${item.layout_ref_id
@@ -1634,10 +1643,10 @@ function renderItems(items) {
         <button class="btn-icon item-duplicate" data-item-id="${item.id}" title="${t('playlist.duplicate_item')}" aria-label="${t('playlist.duplicate_item')}" style="color:var(--text-muted);background:none;border:none;cursor:pointer;padding:4px;border-radius:4px">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
         </button>
-        <button class="btn-icon item-move" data-item-id="${item.id}" data-dir="up" title="${t('playlist.move_up')}" aria-label="${t('playlist.move_up')}" ${i === 0 ? 'disabled' : ''} style="color:var(--text-muted);background:none;border:none;cursor:pointer;padding:4px;border-radius:4px;${i === 0 ? 'opacity:0.3;cursor:not-allowed' : ''}">
+        <button class="btn-icon item-move" data-item-id="${item.id}" data-dir="up" title="${t('playlist.move_up')}" aria-label="${t('playlist.move_up')}" ${i === 0 ? 'disabled' : ''} style="color:var(--text-muted);background:none;border:none;cursor:pointer;padding:4px;border-radius:4px;">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="18 15 12 9 6 15"/></svg>
         </button>
-        <button class="btn-icon item-move" data-item-id="${item.id}" data-dir="down" title="${t('playlist.move_down')}" aria-label="${t('playlist.move_down')}" ${i === items.length - 1 ? 'disabled' : ''} style="color:var(--text-muted);background:none;border:none;cursor:pointer;padding:4px;border-radius:4px;${i === items.length - 1 ? 'opacity:0.3;cursor:not-allowed' : ''}">
+        <button class="btn-icon item-move" data-item-id="${item.id}" data-dir="down" title="${t('playlist.move_down')}" aria-label="${t('playlist.move_down')}" ${i === items.length - 1 ? 'disabled' : ''} style="color:var(--text-muted);background:none;border:none;cursor:pointer;padding:4px;border-radius:4px;">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
         </button>
         <button class="btn-icon item-remove" data-item-id="${item.id}" title="${t('common.delete')}" aria-label="${t('playlist.remove_item')}" style="color:var(--text-muted);background:none;border:none;cursor:pointer;padding:4px;border-radius:4px">
@@ -1659,6 +1668,7 @@ function renderItems(items) {
   bindSelection(itemsEl, items);
   bindSlotRows(itemsEl);
   if (corpReadOnly) lockCorporateRows(itemsEl);
+  if (itemsReadOnly) lockReadOnlyRows(itemsEl);
 
   // Duration saves once the clicking stops, and does not rebuild the page. Each spinner click fires
   // input/change, and saving + re-rendering on every one cost a request, a revision and a full
@@ -1818,15 +1828,16 @@ function renderItems(items) {
   // #105 duplicate: server copies the row + its schedule blocks, appended at the end.
   itemsEl.querySelectorAll('.item-duplicate').forEach(btn => {
     btn.addEventListener('click', async (e) => {
-      const itemId = e.currentTarget.dataset.itemId;
+      const itemId = btn.dataset.itemId;
       try {
-        e.currentTarget.disabled = true;
+        btn.disabled = true;
         await api.duplicatePlaylistItem(currentPlaylistId, itemId);
         const playlist = await api.getPlaylist(currentPlaylistId);
         renderItems(playlist.items || []);
         refreshAfterMutation();
         showToast(t('playlist.toast.item_duplicated'));
       } catch (err) {
+        btn.disabled = false;
         showToast(err.message, 'error');
       }
     });
@@ -1857,7 +1868,7 @@ function renderItems(items) {
         renderItems(updated);
         refreshAfterMutation();
       } catch (err) {
-        showToast(err.message, 'error');
+        await reorderFailed(err);
       }
     });
   });
@@ -1892,8 +1903,8 @@ function slotRowHtml(item, i, total) {
       <div style="display:flex;gap:6px;flex-wrap:wrap">
         ${author ? btn('slot-settings', t('corp.hq.slot_settings')) + btn('slot-remove', t('corp.hq.remove_slot')) : ''}
         ${btn('slot-preview', t('corp.hq.preview'))}
-        ${author ? `<button class="btn-icon item-move" data-item-id="${item.id}" data-dir="up" title="${t('playlist.move_up')}" aria-label="${t('playlist.move_up')}" ${i === 0 ? 'disabled' : ''} style="color:var(--text-muted);background:none;border:none;cursor:pointer;padding:4px;${i === 0 ? 'opacity:0.3;cursor:not-allowed' : ''}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="18 15 12 9 6 15"/></svg></button>
-        <button class="btn-icon item-move" data-item-id="${item.id}" data-dir="down" title="${t('playlist.move_down')}" aria-label="${t('playlist.move_down')}" ${i === total - 1 ? 'disabled' : ''} style="color:var(--text-muted);background:none;border:none;cursor:pointer;padding:4px;${i === total - 1 ? 'opacity:0.3;cursor:not-allowed' : ''}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg></button>` : ''}
+        ${author ? `<button class="btn-icon item-move" data-item-id="${item.id}" data-dir="up" title="${t('playlist.move_up')}" aria-label="${t('playlist.move_up')}" ${i === 0 ? 'disabled' : ''} style="color:var(--text-muted);background:none;border:none;cursor:pointer;padding:4px;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="18 15 12 9 6 15"/></svg></button>
+        <button class="btn-icon item-move" data-item-id="${item.id}" data-dir="down" title="${t('playlist.move_down')}" aria-label="${t('playlist.move_down')}" ${i === total - 1 ? 'disabled' : ''} style="color:var(--text-muted);background:none;border:none;cursor:pointer;padding:4px;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg></button>` : ''}
       </div>
     </div>`;
 }
@@ -1927,6 +1938,22 @@ function bindSlotRows(itemsEl) {
  */
 function corpIsReadOnly() {
   return !!(corpEditor && corpEditor.mode === 'corporate' && corpEditor.canAuthor !== true);
+}
+
+/**
+ * A member who cannot change this playlist (workspace viewer, or #714 admin-only for a non-admin):
+ * the rows keep what they show but lose every control the server would refuse. Buttons and the
+ * selection ticks are hidden, inputs and selects are disabled, and nothing can be dragged. The slot
+ * preview is the one read-only button and stays.
+ */
+function lockReadOnlyRows(itemsEl) {
+  itemsEl.querySelectorAll('.playlist-item').forEach((row) => {
+    row.draggable = false;
+    row.style.cursor = 'default';
+    row.querySelectorAll('button').forEach((b) => { if (!b.classList.contains('slot-preview')) b.hidden = true; });
+    row.querySelectorAll('.item-select').forEach((cb) => { cb.hidden = true; });
+    row.querySelectorAll('input, select').forEach((el) => { el.disabled = true; });
+  });
 }
 
 /**
@@ -2120,11 +2147,23 @@ function setupDragReorder(container) {
       renderItems(items);
       refreshAfterMutation();
     } catch (err) {
-      showToast(err.message, 'error');
-      const playlist = await api.getPlaylist(currentPlaylistId);
-      renderItems(playlist.items || []);
+      await reorderFailed(err);
     }
   });
+}
+
+/*
+ * QA pass 5 fresh-7: a refused reorder (arrows or drag) always re-reads the playlist, so a list
+ * someone else changed is not refused again on every click. A stale list (409 STALE_ITEM_IDS: an
+ * item added or removed elsewhere since this page loaded) says the page was reloaded.
+ */
+async function reorderFailed(err) {
+  const stale = err && (err.code === 'STALE_ITEM_IDS' || err.status === 409);
+  showToast(stale ? t('playlist.reorder_stale_reloaded') : (err && err.message) || String(err), stale ? 'warning' : 'error');
+  try {
+    const playlist = await api.getPlaylist(currentPlaylistId);
+    renderItems(playlist.items || []);
+  } catch (_) { /* the toast already said what went wrong */ }
 }
 
 function inlineEdit(playlist, field) {
@@ -2260,7 +2299,10 @@ async function showAddHoldModal(playlistId, trigger) {
       d.root.querySelector('#holdSeconds').focus();
       return;
     }
-    e.currentTarget.disabled = true;
+    // e.currentTarget is null once the event has finished dispatching (after the first await), so
+    // keep the button itself for the failure path below.
+    const btn = e.currentTarget;
+    btn.disabled = true;
     try {
       const page = await api.getLibraryPage({ type: 'hold', limit: 100 });
       const rows = Array.isArray(page) ? page : (page.items || []);
@@ -2274,7 +2316,7 @@ async function showAddHoldModal(playlistId, trigger) {
       document.getElementById('addHoldBtn')?.focus();
     } catch (err) {
       d.root.querySelector('[data-err]').textContent = err.message;
-      e.currentTarget.disabled = false;
+      btn.disabled = false;
     }
   });
 }

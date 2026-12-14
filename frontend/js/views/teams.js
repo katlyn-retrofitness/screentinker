@@ -2,6 +2,7 @@ import { api } from '../api.js';
 import { showToast } from '../components/toast.js';
 import { t, tn } from '../i18n.js';
 import { esc } from '../utils.js';
+import { promptDialog } from '../components/library/dialog.js';
 
 // A refused request must reject, not resolve.
 //
@@ -40,7 +41,7 @@ async function renderList(container) {
   `;
 
   document.getElementById('newTeamBtn').onclick = async () => {
-    const name = prompt(t('team.prompt_name'));
+    const name = await promptDialog({ label: t('team.prompt_name') });
     if (!name) return;
     const team = await API('/teams', { method: 'POST', body: JSON.stringify({ name }) });
     window.location.hash = `#/team/${team.id}`;
@@ -71,7 +72,7 @@ async function renderList(container) {
 
     list.innerHTML = `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:16px">
       ${teams.map(team => `
-        <div class="content-item" style="cursor:pointer" onclick="window.location.hash='#/team/${team.id}'">
+        <div class="content-item" style="cursor:pointer" data-href="#/team/${esc(team.id)}">
           <div style="padding:20px">
             <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px">
               <div style="width:40px;height:40px;border-radius:50%;background:var(--accent);display:flex;align-items:center;justify-content:center;font-size:18px;font-weight:700;color:white">${esc(team.name[0].toUpperCase())}</div>
@@ -84,6 +85,7 @@ async function renderList(container) {
         </div>
       `).join('')}
     </div>`;
+    list.querySelectorAll('[data-href]').forEach((el) => el.addEventListener('click', () => { window.location.hash = el.dataset.href; }));
   } catch (err) { showToast(err.message, 'error'); }
 }
 
@@ -161,9 +163,9 @@ async function renderTeamDetail(container, teamId) {
   `;
 
   document.getElementById('inviteMemberBtn').onclick = async () => {
-    const email = prompt(t('team.prompt_email'));
+    const email = await promptDialog({ label: t('team.prompt_email') });
     if (!email) return;
-    const role = prompt(t('team.prompt_role'), 'editor');
+    const role = await promptDialog({ label: t('team.prompt_role'), value: 'editor' });
     if (!['viewer', 'editor', 'owner'].includes(role)) { showToast(t('team.toast.invalid_role'), 'error'); return; }
     try {
       await API(`/teams/${teamId}/invite`, { method: 'POST', body: JSON.stringify({ email, role }) });

@@ -112,6 +112,9 @@ function parseBody(raw, contentType) {
   const text = Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw || '');
   const ct = String(contentType || '').toLowerCase();
   const head = text.trimStart().slice(0, 1);
+  // Nothing at all (an empty test ping, a sender that gave up before the body): said as such, so a
+  // table hook can refuse it while an emergency "clear" hook that needs no body still runs.
+  if (!head) return { body: {}, text, format: 'empty' };
   if (ct.includes('json') || head === '{' || head === '[') {
     try { return { body: JSON.parse(text), text, format: 'json' }; } catch { return { body: null, text, format: 'invalid', error: 'The body is not valid JSON.' }; }
   }
@@ -277,6 +280,7 @@ function normaliseInput(db, workspaceId, body, existing = null) {
   if (!existing && !KINDS.includes(kind)) return { error: `kind must be one of: ${KINDS.join(', ')}` };
   if (!existing) out.kind = kind;
   if (b.name !== undefined || !existing) {
+    if (require('../api-errors').notTextField(b, ['name'])) return { error: 'name must be text', field: 'name' };
     const name = String(b.name || '').trim().slice(0, 120);
     if (!name) return { error: 'name required' };
     out.name = name;
@@ -541,13 +545,43 @@ function runMassNotification(db, hook, cfg, ctx, parsed) {
     for (const a of alerts) {
       // Exercise / Test / System messages never take a screen.
       if (!a.sent) a.sent = now.toISOString();
-      if (!a.expires) a.expires = new Date(Date.parse(a.sent) + expiresMin * 60000).toISOString();
+      // No <expires>: the window runs from when it reached us (or its sent time, if that is later). From
+      // <sent> alone, a delayed or retransmitted alert, or a sender whose clock is off, was already over
+      // on arrival and never shown while the reply said "raised".
+      // With a real <effective> later than that, the window starts there, or a scheduled alert
+      // further ahead than the default window would end before it began and never show.
+      if (!a.expires) {
+        const sentMs = Date.parse(a.sent);
+        let from = Number.isFinite(sentMs) ? Math.max(sentMs, now.getTime()) : now.getTime();
+        const start = require('../cap/feeds').startOf(a);
+        if (start !== null) from = Math.max(from, start * 1000);
+        a.expires = new Date(from + expiresMin * 60000).toISOString();
+      }
       if (!a.identifier) a.identifier = bodyId(parsed);
       if (!a.sender) a.sender = `hook:${hook.id}`;
     }
     const out = applyEmergency(db, hook, cfg, { alerts });
     const skipped = alerts.filter((a) => a.status !== 'Actual').length;
     if (skipped) out.outcome += `; ${skipped} not Actual (test/exercise) and not shown`;
+    // An <expires> the sender set in the past: stored, never shown, and said so (not counted as raised).
+    const over = alerts.filter((a) => a.msgType !== 'Cancel' && Date.parse(a.expires) <= now.getTime());
+    if (over.length) {
+      const note = `${over.length} already expired (expires ${over[0].expires}) and not shown`;
+      out.outcome = (out.raised || out.cleared) ? `${out.outcome}; ${note}` : `${note}${skipped ? `; ${skipped} not Actual (test/exercise)` : ''}`;
+    }
+    // An <expires> at or before its own <effective>: it ends before it starts, so it never shows
+    // (feeds.isLive), is not counted as raised (feeds.applyPush) and is not reported as scheduled.
+    const { startOf, neverShows } = require('../cap/feeds');
+    const never = alerts.filter((a) => a.status === 'Actual' && a.msgType !== 'Cancel' && !over.includes(a) && neverShows(a));
+    if (never.length) {
+      const note = `${never.length} expires before it takes effect (expires ${never[0].expires}, effective ${never[0].effective}) and is not shown`;
+      out.outcome = (out.raised || out.cleared || over.length) ? `${out.outcome}; ${note}` : note;
+    }
+    // A real schedule (<effective> later than <sent>, lib/cap/feeds.js startOf): stored and shown at
+    // that time, and said so rather than reading as on screen now.
+    const later = alerts.filter((a) => a.status === 'Actual' && a.msgType !== 'Cancel' && !over.includes(a) && !never.includes(a)
+      && startOf(a) !== null && startOf(a) * 1000 > now.getTime());
+    if (later.length) out.outcome += `; ${later.length} scheduled to show from ${later[0].effective}`;
     return out;
   }
   if (parsed.format === 'invalid') return { ok: false, status: 400, outcome: parsed.error };
@@ -577,6 +611,9 @@ function runMassNotification(db, hook, cfg, ctx, parsed) {
 function runTrigger(db, hook, cfg, io) {
   const t = db.prepare('SELECT * FROM triggers WHERE id = ? AND workspace_id = ?').get(cfg.trigger_id, hook.workspace_id);
   if (!t) return { ok: false, status: 409, outcome: 'The trigger no longer exists.' };
+  // A switched-off trigger is not in any screen's payload (lib/device-triggers.js), so a relayed
+  // code would reach a player that has nothing to match it against: say so instead of "fired".
+  if (!t.enabled) return { ok: false, status: 409, outcome: 'That trigger is switched off.' };
   const token = cfg.op === 'clear' ? t.clear_token : t.match_token;
   if (!token) return { ok: false, status: 409, outcome: 'That trigger has no clear code.' };
   const devices = db.prepare(`SELECT DISTINCT d.* FROM trigger_assignments ta JOIN devices d ON d.workspace_id = ?
@@ -604,11 +641,18 @@ function runTrigger(db, hook, cfg, io) {
 
 /* ============================== table data source ============================== */
 
-function rowsFrom(value) {
+/*
+ * ⚠️ AN OBJECT IS ONE ROW ONLY IF IT NAMES A COLUMN. `{}` (an empty POST, a test ping) and an object
+ * with none of the table's column names used to become one row of empty cells, so "Replace all
+ * rows" wiped a menu board and "Add rows" appended blanks. `lowerColumns` are the table's column
+ * names, lower-cased.
+ */
+function rowsFrom(value, lowerColumns = []) {
   if (Array.isArray(value)) return value;
   if (value && typeof value === 'object') {
     for (const k of ['rows', 'items', 'data', 'records', 'results']) if (Array.isArray(value[k])) return value[k];
-    return [value];
+    const cols = new Set(lowerColumns);
+    return Object.keys(value).some((k) => cols.has(k.toLowerCase())) ? [value] : null;
   }
   return null;
 }
@@ -618,16 +662,17 @@ function rowsFrom(value) {
  * changed. A test must never destroy data — the page's sample body is an empty list, and a "Replace
  * all rows" hook run for real with it empties the table.
  */
-async function runData(db, hook, cfg, ctx, { dryRun = false } = {}) {
+async function runData(db, hook, cfg, ctx, { dryRun = false, format = 'json' } = {}) {
   const ds = db.prepare('SELECT * FROM data_sources WHERE id = ? AND workspace_id = ?').get(cfg.data_source_id, hook.workspace_id);
   if (!ds || ds.type !== 'table') return { ok: false, status: 409, outcome: 'The Table data source no longer exists.' };
   let conf;
   try { conf = JSON.parse(ds.config || '{}'); } catch { conf = {}; }
   const columns = Array.isArray(conf.columns) ? conf.columns : [];
   if (!columns.length) return { ok: false, status: 409, outcome: 'The table has no columns yet.' };
-  const incoming = rowsFrom(renderValue(cfg.rows, ctx));
-  if (!incoming) return { ok: false, status: 422, outcome: 'No rows in the body (send an array, or an object with rows/items).' };
   const lower = columns.map((c) => String(c).toLowerCase());
+  if (format === 'empty') return { ok: false, status: 400, outcome: 'The body is empty: send the rows as JSON.' };
+  const incoming = rowsFrom(renderValue(cfg.rows, ctx), lower);
+  if (!incoming) return { ok: false, status: 400, outcome: 'No rows in the body (send an array, or an object with rows/items).' };
   const toRow = (r) => {
     if (Array.isArray(r)) return columns.map((_, i) => asText(r[i]).slice(0, 2000));
     if (r && typeof r === 'object') {
@@ -637,6 +682,10 @@ async function runData(db, hook, cfg, ctx, { dryRun = false } = {}) {
     return [asText(r).slice(0, 2000), ...columns.slice(1).map(() => '')];
   };
   const fresh = incoming.slice(0, 500).map(toRow);
+  // Rows that name none of the columns are blank: never written over real ones.
+  if (fresh.length && fresh.every((r) => r.every((c) => c === ''))) {
+    return { ok: false, status: 400, outcome: `No row in the body has a value for any of the table's columns (${columns.join(', ').slice(0, 200)}).` };
+  }
   let rows;
   if (cfg.mode === 'replace') rows = fresh;
   else if (cfg.mode === 'append') rows = (conf.rows || []).concat(fresh);
@@ -684,8 +733,9 @@ function runPlaylist(db, hook, cfg, ctx) {
     if (Number.isFinite(v) && v >= 1) mins = Math.min(v, ov.MAX_MINUTES);
   }
   const r = ov.start(db, { workspaceId: hook.workspace_id, hookId: hook.id, playlistId: cfg.playlist_id, minutes: mins, scopes: cfg.scopes });
-  if (r.error) return { ok: false, status: 409, outcome: r.error };
-  return { ok: true, screens: r.devices, ends_at: r.ends_at, outcome: `switched ${r.devices} screen(s) for ${mins} minute(s)` };
+  if (r.error) return { ok: false, status: 409, outcome: r.error, code: r.code };
+  const skippedNote = r.skipped_wall_panels ? `; left out ${r.skipped_wall_panels} video wall panel(s) whose wall is not all in scope` : '';
+  return { ok: true, screens: r.devices, ends_at: r.ends_at, outcome: `switched ${r.devices} screen(s) for ${mins} minute(s)${skippedNote}` };
 }
 
 /* ============================== run ============================== */
@@ -699,10 +749,17 @@ async function run(db, hook, parsed, { query = {}, io = null, test = false, log 
   const ctx = { body: parsed.body == null ? {} : parsed.body, query: query || {}, hook: { name: hook.name } };
   let r;
   try {
-    if (hook.kind === 'emergency') r = runEmergency(db, hook, cfg, ctx, parsed);
+    /*
+     * ⚠️ MALFORMED JSON IS REFUSED FOR EVERY KIND, before anything runs. It used to reach the kind
+     * as an empty body: a table hook replaced the table with one blank row, and an emergency hook
+     * answered "the templates were both empty", which sent whoever was wiring a fire panel off
+     * editing templates. A body cut off mid-send is the usual cause.
+     */
+    if (parsed.format === 'invalid') r = { ok: false, status: 400, outcome: parsed.error || 'The body is not valid JSON.' };
+    else if (hook.kind === 'emergency') r = runEmergency(db, hook, cfg, ctx, parsed);
     else if (hook.kind === 'mass_notification') r = runMassNotification(db, hook, cfg, ctx, parsed);
     else if (hook.kind === 'trigger') r = runTrigger(db, hook, cfg, io);
-    else if (hook.kind === 'data') r = await runData(db, hook, cfg, ctx, { dryRun: test });
+    else if (hook.kind === 'data') r = await runData(db, hook, cfg, ctx, { dryRun: test, format: parsed.format });
     else if (hook.kind === 'playlist') r = runPlaylist(db, hook, cfg, ctx);
     else r = { ok: false, status: 500, outcome: 'Unknown hook kind' };
   } catch (e) {

@@ -115,14 +115,10 @@ const OFFLINE_DEBOUNCE_MS = 5000;
 // disconnect handler bail out instead of arming a timer. Drained on consumption.
 const evictedSockets = new Set();
 
-// Proof-of-play write throttle. A player stuck in a tight loop (e.g. a playlist
-// with 0-second item durations) fires device:play-event 'play_start' several
-// times per second; unthrottled this once bloated play_logs to ~900k rows
-// (~3 inserts/sec from a single web player). Cap proof-of-play inserts to at
-// most one per device per PLAY_LOG_MIN_GAP_MS. The live dashboard progress
-// event is still forwarded every time, so the UI is unaffected. In-memory only.
-const lastPlayLogAt = new Map();
-const PLAY_LOG_MIN_GAP_MS = 2000;
+// Proof-of-play write throttle: per item and zone, with a burst cap per zone (lib/play-throttle.js
+// says why). The live dashboard progress event is still forwarded every time. In-memory only.
+const { createPlayThrottle, MIN_GAP_MS: PLAY_LOG_MIN_GAP_MS } = require('../lib/play-throttle');
+const playThrottle = createPlayThrottle();
 
 /*
  * Close the device's most recent OPEN play. Hoisted out of the message handler (#307): it was
@@ -138,10 +134,11 @@ const PLAY_LOG_MIN_GAP_MS = 2000;
  * query, never correctness.
  */
 const openPlayRow = new Map();
-const playKey = (contentId, widgetId) => `${contentId || ''}|${widgetId || ''}`;
+// The zone is part of the key: two zones of one screen can show the same item at once.
+const playKey = (contentId, widgetId, zoneId) => `${contentId || ''}|${widgetId || ''}|${zoneId || ''}`;
 
-function rememberOpenPlay(deviceId, contentId, widgetId, rowid) {
-  openPlayRow.set(deviceId, { rowid, key: playKey(contentId, widgetId) });
+function rememberOpenPlay(deviceId, contentId, widgetId, rowid, zoneId) {
+  openPlayRow.set(deviceId, { rowid, key: playKey(contentId, widgetId, zoneId) });
 }
 
 /*
@@ -151,11 +148,11 @@ function rememberOpenPlay(deviceId, contentId, widgetId, rowid) {
  * plausible duration. When the keys disagree we fall back to the search, which is what the
  * database can still answer correctly.
  */
-function takeOpenPlay(deviceId, contentId, widgetId) {
+function takeOpenPlay(deviceId, contentId, widgetId, zoneId) {
   const e = openPlayRow.get(deviceId);
   if (!e) return null;
   openPlayRow.delete(deviceId);
-  return e.key === playKey(contentId, widgetId) ? e.rowid : null;
+  return e.key === playKey(contentId, widgetId, zoneId) ? e.rowid : null;
 }
 
 /*
@@ -169,8 +166,8 @@ function takeOpenPlay(deviceId, contentId, widgetId) {
  * sends play_end, so those stay open) must survive its later skip. When nothing matches, the start
  * was throttled and never written, and there is nothing to retract.
  *
- * playLogAtBeforeOpen is the throttle clock as it stood before the remembered row was written, so a
- * retraction can wind the throttle back (see the play_end branch). Same bound as openPlayRow: one
+ * playLogAtBeforeOpen is the throttle's undo token for the remembered row, so a retraction can wind
+ * the throttle back (see the play_end branch). Same bound as openPlayRow: one
  * entry per device, replaced on each logged start, deleted on disconnect.
  */
 const playLogAtBeforeOpen = new Map();
@@ -210,9 +207,7 @@ function retractSkippedPlay(deviceId, data, endSec) {
    * or two, and a throttle still counting the retracted play would drop THAT one: a real play lost
    * to make room for one that never happened.
    */
-  if (removed && known != null) {
-    if (before) lastPlayLogAt.set(deviceId, before); else lastPlayLogAt.delete(deviceId);
-  }
+  if (removed && known != null) playThrottle.undo(before);
   return removed;
 }
 
@@ -264,6 +259,12 @@ const _insertLayoutPlay = { run: (...a) => db.prepare(`
   VALUES (?, NULL, NULL, NULL, ?, ?, 'layout', (SELECT workspace_id FROM devices WHERE id = ?), ?)
 `).run(...a) };
 const lastLayoutLogAt = new Map();
+// QA pass 6 fresh6-3: layout_end closes the device's open row for that layout step.
+const _closeLayoutPlay = { run: (...a) => db.prepare(`
+  UPDATE play_logs SET ended_at = ?, duration_sec = ? - started_at, completed = 1
+  WHERE id = (SELECT id FROM play_logs WHERE device_id = ? AND trigger_type = 'layout' AND ended_at IS NULL AND layout_id = ?
+              ORDER BY started_at DESC, id DESC LIMIT 1)
+`).run(...a) };
 
 /* Close by rowid — the whole point of remembering it. */
 const _closePlayById = db.prepare(`
@@ -281,6 +282,7 @@ const _closePlay = db.prepare(`
     SELECT id FROM play_logs
     WHERE device_id = ? AND ended_at IS NULL
       AND (content_id = ? OR widget_id = ?)
+      AND (? IS NULL OR zone_id = ?)
     ORDER BY started_at DESC, id DESC LIMIT 1
   )
 `);
@@ -289,7 +291,7 @@ const _closePlay = db.prepare(`
  * socket; the batch cap is what replaces the throttle above for replayed plays, since a flush
  * must not be decimated by a limiter meant to bound a runaway LIVE player.
  */
-const { normalizeBackfillPlay, boundBatch, closeStrandedPlays } = require('../lib/play-backfill');
+const { normalizeBackfillPlay, boundBatch, closeStrandedPlays, correctSweptPlays } = require('../lib/play-backfill');
 // Existence probes for the proof-of-play insert (see the play_start handler): the id a
 // player reports comes from its CACHED playlist and can outlive the row it names.
 const contentExists = db.prepare('SELECT 1 FROM content WHERE id = ?').pluck();
@@ -312,6 +314,20 @@ const { getUserPlan } = require('../middleware/subscription');
 // Phase 2.3: deviceRoom() resolves a device_id to its workspace room so
 // dashboardNs.emit can be scoped instead of broadcast platform-wide.
 const { deviceRoom, emitToWorkspace } = require('../lib/socket-rooms');
+
+/*
+ * #1167: store an APK update failure (or its clearing) and tell the screen's workspace, so the
+ * device page can say so right after Force Update instead of only in the screen log.
+ */
+function noteOtaFailure(deviceId, failure) {
+  try {
+    const lib = require('../lib/apk-ota-failure');
+    if (!lib.record(db, deviceId, failure)) return;
+    emitToDeviceWorkspace(_dashboardNsRef, deviceId, 'dashboard:device-ota', {
+      device_id: deviceId, ota_failure: failure ? failure.code : null, ota_failure_version: failure ? failure.version : null,
+    });
+  } catch (e) { console.warn(`[ota] failure report from ${deviceId}: ${e.message}`); }
+}
 
 function emitToDeviceWorkspace(dashboardNs, deviceId, event, payload) {
   if (!dashboardNs) return;   // an applier called before the namespaces exist (a unit test, a mesh write at boot)
@@ -439,6 +455,14 @@ function applyCapabilities(deviceId, data) {
   // parseDeclared drops names this server does not understand, so a newer player cannot grow the
   // column unboundedly, and returns null for both "absent" and "malformed" — neither of which is
   // a statement about the device, so both leave the baseline in charge.
+  // #1174: which video codecs the player's decoder lacks, reported beside the capabilities (same two
+  // places). Same rule: absent or malformed leaves the column alone; a list (even []) is a statement.
+  try {
+    const rawCodecs = data && (data.missing_video_codecs ?? (data.device_info && data.device_info.missing_video_codecs));
+    const codecs = require('../lib/video-variants').parseMissingCodecs(rawCodecs);
+    if (codecs !== null) db.prepare('UPDATE devices SET missing_video_codecs = ? WHERE id = ?').run(JSON.stringify(codecs), deviceId);
+  } catch (_) { /* a codec report must never cost the player its registration */ }
+
   const declared = capsLib.parseDeclared(raw);
   if (declared === null) return;
 
@@ -508,7 +532,7 @@ function logDeviceStatus(deviceId, status, reason, detail) {
 // meaningless. Ordered by id for a stable auto-election.
 // platform + ip_address are selected for the sync-backend resolver, not for election: it decides
 // native-vs-ours from what the members ARE (BrightSign?) and where they are (one L2 network?).
-function groupSyncMembers(group) {
+function groupSyncMembers(group, cohort) {
   /*
    * ⚠️ Membership is decided on the RESOLVED playlist. This used to read d.playlist_id, i.e. the
    * copy the old fan-out left on each device — so once group and wall playlists stopped being
@@ -522,14 +546,16 @@ function groupSyncMembers(group) {
    * readers (this, deviceSyncGroup, syncDecisionFor, groupSenderEligible) — see
    * lib/corporate/resolve.js.
    */
-  return corpResolve.syncMembers(db, group, 'd.id, d.status, d.platform, d.ip_address');
+  // `cohort`: the members on that playlist (regression-p3-4: a group split across zones by a
+  // local-time schedule is two cohorts, each synced and led on its own). Omitted: the main key.
+  return corpResolve.syncMembers(db, group, 'd.id, d.status, d.platform, d.ip_address', cohort);
 }
 
 // Elect the group's sync leader: the pinned leader if it's an online, playlist-matching member;
 // else the first online matching member; else the first matching member (stable id while all
 // offline). null if the group has no eligible members.
-function resolveGroupLeader(group) {
-  const members = groupSyncMembers(group);
+function resolveGroupLeader(group, cohort) {
+  const members = groupSyncMembers(group, cohort);
   if (!members.length) return null;
   const online = members.filter(m => m.status === 'online');
   if (group.leader_device_id && online.some(m => m.id === group.leader_device_id)) return group.leader_device_id;
@@ -549,8 +575,9 @@ function resolveGroupSync(device, deviceId) {
   // device.playlist_id is already the resolved id (buildPlaylistPayload selects it from the view).
   const group = deviceSyncGroup(deviceId, device?.playlist_id);
   if (!group) return null;
-  const members = groupSyncMembers(group);
-  const leaderId = resolveGroupLeader(group);
+  // The device's own cohort: the members on the same playlist, with a leader among them.
+  const members = groupSyncMembers(group, device.playlist_id);
+  const leaderId = resolveGroupLeader(group, device.playlist_id);
   if (!leaderId) return null;
 
   // Which protocol this group actually runs. The decision lives in one pure function so the
@@ -793,6 +820,55 @@ const contentRowForUrl = db.prepare('SELECT * FROM content WHERE id = ?');
 // Read only when an item actually has stored copies — not added to the payload's device SELECT,
 // which stays exactly the column list #336 pins.
 const deviceFetchFlags = db.prepare('SELECT workspace_id, storage_direct_fetch FROM devices WHERE id = ?');
+/* The address this screen reaches the server on, from its live connection, or null. */
+function deviceOrigin(deviceId) {
+  try {
+    const conn = heartbeat.getConnection(deviceId);
+    const sock = conn && _deviceNsRef && _deviceNsRef.sockets.get(conn.socketId);
+    if (!sock) return null;
+    const o = require('../lib/identify').originFromHandshake(sock.handshake);
+    return /^https?:\/\/[^/]+$/.test(o || '') ? o : null;
+  } catch (_) { return null; }
+}
+
+/*
+ * Interactive slides as interactive webpages (see the call site). Each full-screen slide item whose
+ * CURRENT widget config says interactive becomes widget_type 'webpage' with the interactive config
+ * KioskLogic.parse reads on every player: the slide's render address, its idle time, and the hosts
+ * its taps open. The page itself is unchanged: it is the same slide, run by the same TAP_SCRIPT.
+ */
+function asInteractiveSlides(items, deviceId, layout, originFor = deviceOrigin) {
+  if (!Array.isArray(items) || !items.length) return;
+  if (layout && Array.isArray(layout.zones) && layout.zones.length > 1) return;   // zones: never interactive
+  const tap = require('../lib/slide-tap');
+  let origin;
+  const cfgOf = db.prepare("SELECT config, updated_at FROM widgets WHERE id = ? AND widget_type = 'slide'");
+  for (const it of items) {
+    if (!it || it.widget_type !== 'slide' || !it.widget_id || it.zone_id) continue;
+    const row = cfgOf.get(it.widget_id);
+    if (!row) continue;
+    let cfg = null;
+    try { cfg = JSON.parse(row.config || '{}'); } catch (_) { cfg = null; }
+    const tpl = cfg && cfg.template;
+    const inter = tpl && tap.normalizeInteractive(tpl.interactive);
+    if (!inter) continue;
+    if (origin === undefined) origin = originFor(deviceId);
+    if (!origin) return;   // no reliable address: every slide plays as before
+    const elements = Array.isArray(tpl.elements) ? tpl.elements.map((e) => ({ tap: tap.normalizeTap(e && e.tap) })) : [];
+    const rev = it.widget_rev != null ? it.widget_rev : row.updated_at;
+    it.widget_type = 'webpage';
+    it.widget_config = JSON.stringify({
+      interactive: true,
+      url: `${origin}/api/widgets/${encodeURIComponent(it.widget_id)}/render?device=${encodeURIComponent(deviceId)}&rev=${encodeURIComponent(String(rev || 0))}`,
+      idle_timeout_sec: inter.idle_sec,
+      allowed_domains: tap.tapHosts(elements),
+      // ⚠️ Never wipe: the address is this server's own, which the player's other pages share.
+      wipe_site_data: false,
+    });
+    it.interactive_slide = true;
+  }
+}
+
 function stampFileUrls(items, deviceId) {
   if (!Array.isArray(items) || !items.length) return;
   let device;
@@ -887,6 +963,7 @@ function buildPlaylistPayloadUnchecked(deviceId, opts = {}) {
       d.local_api_enabled, d.local_api_secret,
       d.default_content_id, d.workspace_id, d.latitude, d.longitude,
       d.capabilities, d.platform, d.android_version, d.client_type,
+      d.h264_copies, d.missing_video_codecs, -- #1174: an H.264 copy for a screen without AV1/VP9/HEVC
       d.screen_width, d.screen_height, -- 3.0: which orientation version of a layout this screen gets
       d.render_width, d.render_height, -- image-as-video: no copy when the UI already renders the image's size (#904)
       d.id -- an experiment's per-screen variant condition (lib/local-conditions 'screens') needs it
@@ -1018,7 +1095,7 @@ function buildPlaylistPayloadUnchecked(deviceId, opts = {}) {
     // No playlist, or an empty/unpublished one: the card. An alert must never show nothing.
     if (!Array.isArray(items) || !items.length) {
       require('../lib/cap/feeds').ensureWidget(db, feed);
-      items = [require('../lib/cap/feeds').cardItem(feed)];
+      items = [require('../lib/cap/feeds').cardItem(feed, capNow.alerts)];
       playback_order = 'sequential';
     } else {
       playback_order = (pl && pl.published_playback_order) || 'sequential';
@@ -1072,6 +1149,11 @@ function buildPlaylistPayloadUnchecked(deviceId, opts = {}) {
        * never fatal: the loop as published is always the fallback.
        */
       if (device.workspace_id) {
+        // #1093: a deck's layout for this screen's shape (lib/slide-shapes.js). Total: as published on any error.
+        // ⚠️ SHAPE FIRST, THEN LANGUAGE. The shape swap looks a slide up by its base widget, so after a
+        // language swap it found nothing and a translated screen lost its shape; the language swap
+        // knows the translation of each shape variant (lib/sign-translate.js approve).
+        assignments = require('../lib/slide-shapes').applyScreenShape(db, device, assignments);
         try { assignments = require('../lib/sign-translate').applyScreenLanguage(db, deviceId, device.workspace_id, assignments); }
         catch (e) { console.warn(`[translate] screen language skipped for ${deviceId}: ${e && e.message}`); }
       }
@@ -1112,6 +1194,8 @@ function buildPlaylistPayloadUnchecked(deviceId, opts = {}) {
           items = dropLiveIfUnsupported(items);   // a trigger playlist can carry a live item too
           // A slide's clips as WebM for a slide engine without H.264, like the playlist's below.
           try { require('../lib/video-variants').stampSlideMedia(items, device, { lazy: !opts.forecast }); } catch (_) { /* keep the originals */ }
+          // #1174: the H.264 copy for a screen that lacks the codec, as in the playlist below.
+          try { require('../lib/video-variants').stampH264(items, device, { lazy: !opts.forecast }); } catch (_) { /* keep the originals */ }
         }
       }
       triggers.push(projectTrigger(t, items));
@@ -1293,6 +1377,45 @@ function buildPlaylistPayloadUnchecked(deviceId, opts = {}) {
   const group_sync = wall_config || overrideNow || hookNow ? null : resolveGroupSync(device, deviceId);
 
   /*
+   * PLAYLIST PER ZONE ON AN OLDER PLAYER (lib/campaign.js singleLayoutStep). A player that does not
+   * declare layout.campaign gets THE FALLBACK in `assignments`: each layout's main zone, full screen.
+   * When the campaign is just one layout whose zones each play their own items, that is exactly a
+   * plain layout playlist, which every player with zones has played for years: so it gets the layout
+   * and every zone's items, tagged with their zone, instead. Nothing new on the player. Not when the
+   * screen already has a layout of its own, on a wall or in a synced group (one shared item clock),
+   * or under head office, an emergency or an automation hook. The zone overrides below apply to it.
+   */
+  if (!layout && !wall_config && !group_sync && !overrideNow && !hookNow && !corporateSource
+      && device?.playlist_id && !capsLib.supports(device, 'layout.campaign') && capsLib.supports(device, 'playback.zones')) {
+    try {
+      const raw = (db.prepare('SELECT published_campaign FROM playlists WHERE id = ?').get(device.playlist_id) || {}).published_campaign;
+      const one = raw ? require('../lib/campaign').singleLayoutStep(JSON.parse(raw)) : null;
+      const l = one ? require('../lib/playlist-layout').layoutForPayload(db, one.layout_id, require('../lib/layout-variants').canvasVariant(device)) : null;
+      if (l && l.zones.length) {
+        let items = [];
+        for (const z of l.zones) {
+          const list = Array.isArray(one.zones[z.id]) ? one.zones[z.id] : [];
+          for (const it of list) if (it && typeof it === 'object') items.push({ ...it, zone_id: z.id });
+        }
+        if (device.workspace_id) {
+          items = require('../lib/slide-shapes').applyScreenShape(db, device, items);   // #1093; shape first, then language (above)
+          try { items = require('../lib/sign-translate').applyScreenLanguage(db, deviceId, device.workspace_id, items); } catch (_) { /* as published */ }
+        }
+        refreshWidgetRevs(items, deviceId);
+        refreshContentRevs(items);   // re-stamps a.mime_type, so strip live AFTER it
+        items = dropLiveIfUnsupported(items, baseSink);
+        if (items.length) {
+          items.forEach((x, i) => { x.sort_order = i; });
+          layout = l;
+          assignments = items;
+        }
+      }
+    } catch (e) {
+      console.warn(`[campaign] zone list for an older player skipped for ${deviceId}: ${e && e.message}`);
+    }
+  }
+
+  /*
    * #1094 ZONE OVERRIDES (lib/zone-overrides.js): this screen's or its groups' own playlist in one
    * zone of the layout. Never under head office, an emergency, a CAP alert, an automation hook or a
    * wall, which decide the whole screen. In a synced group only group rows apply, so every member
@@ -1378,6 +1501,12 @@ function buildPlaylistPayloadUnchecked(deviceId, opts = {}) {
   // A slide's clips as WebM copies for a screen whose slide engine cannot play H.264 (the native
   // Windows player): same queue, same lazy-vs-forecast rule; every other screen is untouched.
   try { require('../lib/video-variants').stampSlideMedia(assignments, device, { lazy: !opts.forecast }); } catch (_) { /* keep the originals */ }
+  // #1174: an AV1/VP9/HEVC video as its H.264 copy for a screen that cannot decode the original (its
+  // setting, or what its player reported). Same lazy-vs-forecast rule; every other screen untouched.
+  try { require('../lib/video-variants').stampH264(assignments, device, { lazy: !opts.forecast }); } catch (_) { /* keep the originals */ }
+  if (default_content) {
+    try { require('../lib/video-variants').stampH264([default_content], device, { lazy: !opts.forecast }); } catch (_) { /* keep idle content playable */ }
+  }
   // Large stills use the same lazy-vs-forecast rule; without a ready variant, Android keeps the original.
   try { require('../lib/image-as-video-variants').stampItems(assignments, device, { lazy: !opts.forecast }); } catch (_) { /* keep the original image playable */ }
   try { require('../lib/sssp3-fit-rendition').stampItems(assignments, layout, device, { lazy: !opts.forecast }); } catch (_) { /* keep the payload playable */ }
@@ -1388,6 +1517,18 @@ function buildPlaylistPayloadUnchecked(deviceId, opts = {}) {
   // Weather and area conditions are decided here, for this screen (lib/local-conditions.js).
   if (trace) trace.before_local = assignments;
   assignments = require('../lib/local-conditions').filterItems(assignments, device, opts.weather || undefined);
+  /*
+   * INTERACTIVE SLIDES (lib/slide-tap.js, docs/interactive-slides.md). A slide set to "wait while
+   * someone is using it" goes to a player that has the interactive webpage mode (#473) AS an
+   * interactive webpage at the slide's own address: the player then holds it while it is touched
+   * and comes back after the idle time, with no new player code. Full screen only (the mode is), not
+   * on a wall or in a synced group, and only when this screen's own connection says what address it
+   * reaches the server on. Anything else plays the slide as before: its taps still work in the page.
+   */
+  if (!wall_config && !group_sync && device
+      && (capsLib.supports(device, 'playback.web_interactive') || capsLib.supports(device, 'playback.web_interactive_framed'))) {
+    try { asInteractiveSlides(assignments, deviceId, layout); } catch (e) { console.warn(`[slides] interactive slides skipped for ${deviceId}: ${e && e.message}`); }
+  }
   // #660: a playlist's published colour wins over the device's while that playlist plays.
   let playlistBg = null;
   if (bgPlaylistId && require('../lib/corporate/schema-probe').hasColumn(db, 'playlists', 'published_background_color')) {
@@ -1399,7 +1540,10 @@ function buildPlaylistPayloadUnchecked(deviceId, opts = {}) {
     { refreshWidgetRevs, refreshContentRevs, dropLiveIfUnsupported, stampFileUrls }, attract_workspaces);
   try {
     const vv = require('../lib/video-variants');
-    for (const list of Object.values(attract_playlists || {})) vv.stampSlideMedia(list, device, { lazy: !opts.forecast });
+    for (const list of Object.values(attract_playlists || {})) {
+      vv.stampSlideMedia(list, device, { lazy: !opts.forecast });
+      vv.stampH264(list, device, { lazy: !opts.forecast });
+    }
   } catch (_) { /* keep the originals */ }
   const assembled = assemblePayload({ assignments, layout, orientation: device?.orientation || 'landscape', background_color: playlistBg || device?.background_color || null, workspace_id: device?.workspace_id || null, wall_config, group_sync, timezone, triggers, trigger_config, local_api, playback_order, default_content, power_schedule, endpoints: deviceEndpoints, native_video: !!(device && device.native_video), preload_mode: require('../lib/preload-mode').parsePreloadMode(device && device.preload_mode) || null, attract_playlists, attract_workspaces });
   /*
@@ -1440,7 +1584,7 @@ function buildPlaylistPayloadUnchecked(deviceId, opts = {}) {
           const planKey = JSON.stringify({
             device: deviceId, zone,
             normal: { playlist_id: normal.playlist_id, source: normal.source, layout_id: normal.layout_id },
-            schedules: schedules.map((s) => [s.id, s.playlist_id, s.layout_id, s.start_time, s.end_time, s.recurrence, s.recurrence_end, s.priority, s.enabled]),
+            schedules: schedules.map((s) => [s.id, s.playlist_id, s.layout_id, s.start_time, s.end_time, s.recurrence, s.recurrence_end, s.priority, s.enabled, s.timezone_explicit ? s.timezone : null]),
           });
           const plan = planBuilder.buildCached({
             key: planKey,
@@ -1449,7 +1593,7 @@ function buildPlaylistPayloadUnchecked(deviceId, opts = {}) {
           // This is the live scheduler verdict used by evaluateSchedules and
           // device-simulate, including its inclusive end-minute and malformed
           // recurrence compatibility behavior.
-          pickAt: (rows, local) => rows.find((schedule) => scheduler.isScheduleActiveAt(schedule, local)) || null,
+          pickAt: (rows, local, _tz, ms) => rows.find((schedule) => scheduler.isScheduleActiveAt(schedule, local, ms)) || null,
           clock: makeClock(zone),
           });
           const requestedStates = new Map();
@@ -1928,7 +2072,13 @@ function buildPlaylistPayload(deviceId) {
  * the `player-provision` mesh op, when a screen pairs THROUGH a replica and this node is the only
  * place a token may be minted (docs/scale-out-design.md §6).
  */
+/** A finite number, or null: for device-reported numbers stored in columns the dashboard prints. */
+function finiteOrNull(v) {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
 function insertProvisioningRow({ id, pairing_code, token, ip, device_info, attachedNodeId = null }) {
+  if (!require('../lib/numeric-code').isPairingCode(pairing_code)) throw new Error('INVALID_PAIRING_CODE');
   db.prepare(`
     INSERT INTO devices (id, pairing_code, device_token, status, ip_address, android_version, app_version, screen_width, screen_height, render_width, render_height, last_heartbeat, attached_node_id)
     VALUES (?, ?, ?, 'provisioning', ?, ?, ?, ?, ?, ?, ?, strftime('%s','now'), ?)
@@ -1966,7 +2116,7 @@ function provisionViaReplica({ pairing_code, device_info, fingerprint, hw_finger
   }
   emitToDeviceWorkspace(_dashboardNsRef, id, 'dashboard:device-added',
     require('../lib/device-sanitize').stripDeviceSecretsForList(db.prepare('SELECT * FROM devices WHERE id = ?').get(id)));
-  console.log(`New device registered via replica ${nodeId}: ${id} with pairing code: ${pairing_code}`);
+  console.log(`New device registered via replica ${nodeId}: ${id}`);
   return { device_id: id, device_token: token };
 }
 
@@ -2112,6 +2262,21 @@ function eventTimeMs(data, ctx) {
   return Date.now();
 }
 
+/*
+ * device:playback-state as relayed to the dashboard, stamped with the authenticated id. content_name
+ * (QA hands4-1: the native player names what it shows, and the Screens card reads it) is the one
+ * text field a dashboard renders from it, so it is bounded to a short string here; any other type
+ * is dropped. The card writes it with textContent.
+ */
+function playbackStateFor(deviceId, data) {
+  const out = { ...(data && typeof data === 'object' ? data : {}), device_id: deviceId };
+  if ('content_name' in out) {
+    if (typeof out.content_name === 'string' && out.content_name.trim()) out.content_name = out.content_name.trim().slice(0, 200);
+    else delete out.content_name;
+  }
+  return out;
+}
+
 const EVENT_APPLIERS = Object.freeze({
   'info'(deviceId, data, ctx) {
     const di = data && data.device_info;
@@ -2209,7 +2374,7 @@ const EVENT_APPLIERS = Object.freeze({
       // reads as a broken handler and disconnects the panel over — so keep it 0.
       const battRow = db.prepare('SELECT ignore_battery FROM devices WHERE id = ?').get(device_id);
       const ignoreBatt = !!(battRow && battRow.ignore_battery);
-      const battLevel = ignoreBatt ? null : (telemetry.battery_level ?? null);
+      const battLevel = ignoreBatt ? null : finiteOrNull(telemetry.battery_level);
       const battCharging = (ignoreBatt || telemetry.battery_charging == null)
         ? 0
         : (telemetry.battery_charging ? 1 : 0);
@@ -2222,18 +2387,20 @@ const EVENT_APPLIERS = Object.freeze({
         device_id,
         battLevel,
         battCharging,
-        telemetry.storage_free_mb ?? null,
-        telemetry.storage_total_mb ?? null,
-        telemetry.ram_free_mb ?? null,
-        telemetry.ram_total_mb ?? null,
+        // Device-supplied, headed for number columns the dashboard prints. SQLite keeps a string in
+        // a number column as text, so only a finite number is stored; anything else is "no reading".
+        finiteOrNull(telemetry.storage_free_mb),
+        finiteOrNull(telemetry.storage_total_mb),
+        finiteOrNull(telemetry.ram_free_mb),
+        finiteOrNull(telemetry.ram_total_mb),
         // Rounded to one decimal at the source (Phase −1). It was stored at full float
         // precision — 34.700234234333, 87,297 distinct values across 248k rows — and no
         // surface has ever shown more than a whole percent. Free bandwidth on every mesh
         // hop, and a smaller index, for a digit nobody can read.
         typeof telemetry.cpu_usage === 'number' && Number.isFinite(telemetry.cpu_usage)
           ? Math.round(telemetry.cpu_usage * 10) / 10 : null,
-        telemetry.wifi_rssi ?? null,
-        telemetry.uptime_seconds ?? null,
+        finiteOrNull(telemetry.wifi_rssi),
+        finiteOrNull(telemetry.uptime_seconds),
         // Device-supplied text headed for a column the dashboard renders: trim and cap it.
         // 45 chars is the longest legitimate value (a full IPv6 address).
         typeof telemetry.local_ip === 'string' ? telemetry.local_ip.trim().slice(0, 45) || null : null,
@@ -2348,13 +2515,16 @@ const EVENT_APPLIERS = Object.freeze({
     // verbatim, so a device could report progress attributed to a different screen in the same
     // workspace and the dashboard would believe it. Every other relay here stamps the
     // authenticated id; this one now matches.
-    emitToDeviceWorkspace(_dashboardNsRef, deviceId, 'dashboard:playback-state',
-      { ...(data || {}), device_id: deviceId });
+    emitToDeviceWorkspace(_dashboardNsRef, deviceId, 'dashboard:playback-state', playbackStateFor(deviceId, data));
   },
 
   'log'(deviceId, data, ctx) {
     const message = typeof data?.message === 'string' ? data.message.slice(0, 2000) : '';
     if (!message) return;
+    // #1167: "Force update: X not installed ... signed by a different key" from any 3.x player.
+    const tag = typeof data?.tag === 'string' ? data.tag.slice(0, 64) : '';
+    const failure = require('../lib/apk-ota-failure').failureFromLog(tag, message);
+    if (failure) noteOtaFailure(deviceId, failure);
     emitToShellUsers(_dashboardNsRef, deviceId, 'dashboard:device-log', {
       device_id: deviceId,
       tag: typeof data?.tag === 'string' ? data.tag.slice(0, 64) : '',
@@ -2386,6 +2556,9 @@ const EVENT_APPLIERS = Object.freeze({
     if (!device_id || device_id !== deviceId) return;
     db.prepare("UPDATE devices SET ota_status = ?, ota_target_version = ?, ota_attempts = ?, ota_updated_at = strftime('%s','now') WHERE id = ?")
       .run(ota_status ?? 'none', ota_target_version ?? null, ota_attempts ?? 0, device_id);
+    // #1167: a player that reports install failures says so here (absent = an older player: keep).
+    const failure = require('../lib/apk-ota-failure').failureFromStatus(data);
+    if (failure !== undefined) noteOtaFailure(deviceId, failure);
   },
 
   /*
@@ -2562,16 +2735,15 @@ const EVENT_APPLIERS = Object.freeze({
         // a viewer needs every start, proof-of-play does not.
         nowPlaying.noteStart(device_id, { content_id, widget_id, zone_id }, eventTimeMs(data, ctx));
         try { screenVerify.notePlayStart(device_id, { content_id, widget_id, zone_id }, eventTimeMs(data, ctx)); } catch (_) { /* best effort */ }
-        // Throttle proof-of-play inserts per device so a runaway player
+        // Throttle proof-of-play inserts per item and zone so a runaway player
         // (0-second items) can't flood play_logs. Skipped cycles simply
         // don't create a row; the dashboard progress event below still fires.
         // When the event happened: the replica's receipt time for a forwarded play (it may have
         // waited in an outbox), this node's clock for a local socket. The throttle compares
         // event times, so a drained backlog is a sequence of real plays, not one runaway second.
         const nowMs = eventTimeMs(data, ctx);
-        const lastMs = lastPlayLogAt.get(device_id) || 0;
-        if (nowMs - lastMs >= PLAY_LOG_MIN_GAP_MS) {
-          lastPlayLogAt.set(device_id, nowMs);
+        const throttleToken = playThrottle.take(device_id, zone_id || null, data, nowMs);
+        if (throttleToken) {
           // Resolve the reported id against what actually exists rather than handing it
           // straight to a foreign key. content_id references content(id) and widget_id
           // references widgets(id); a stale id from a cached playlist made the INSERT
@@ -2608,8 +2780,8 @@ const EVENT_APPLIERS = Object.freeze({
            * An index makes that search cheap. Not searching at all makes it free, and stays free
            * however much history accumulates — which matters because history only grows.
            */
-          rememberOpenPlay(device_id, cid, wid, info.lastInsertRowid);
-          playLogAtBeforeOpen.set(device_id, lastMs);
+          rememberOpenPlay(device_id, cid, wid, info.lastInsertRowid, zone_id || null);
+          playLogAtBeforeOpen.set(device_id, throttleToken);
         }
         /*
          * #299: a new play beginning is the evidence that closes whatever the last outage or
@@ -2667,6 +2839,12 @@ const EVENT_APPLIERS = Object.freeze({
             try { _insertLayoutPlay.run(device_id, l.name || 'Layout', Math.floor(nowMs / 1000), device_id, l.id); } catch (_) { /* pre-migration */ }
           }
         }
+      } else if (event === 'layout_end') {
+        // The campaign step left the screen (QA pass 6 fresh6-3): its layout row gets its duration.
+        if (typeof data.layout_id === 'string' && data.layout_id) {
+          const endSec = Math.floor(eventTimeMs(data, ctx) / 1000);
+          try { _closeLayoutPlay.run(endSec, endSec, device_id, data.layout_id); } catch (_) { /* pre-migration */ }
+        }
       } else if (event === 'play_offline') {
         /*
          * #299 BACKFILL. A player that kept playing while the socket was down replays what it
@@ -2677,18 +2855,34 @@ const EVENT_APPLIERS = Object.freeze({
          * close the wrong one — the live row that happens to be open right now. Inserting a
          * closed row in one shot removes that race instead of trying to sequence around it.
          *
-         * ⚠️ AND IT DELIBERATELY BYPASSES lastPlayLogAt. That throttle bounds a runaway LIVE
-         * player (one row per device per 2s); applied here it would silently decimate a flush
+         * ⚠️ AND IT DELIBERATELY BYPASSES playThrottle. That throttle bounds a runaway LIVE
+         * player (one row per item per 2s); applied here it would silently decimate a flush
          * to roughly one surviving row per 2s of real flush time — the very loss the backfill
          * exists to prevent. boundBatch caps the payload instead.
          */
         const nowSec = Math.floor(Date.now() / 1000);
         const plays = boundBatch(data.plays);
+        /*
+         * ⚠️ AN UNPAIRED DEVICE (no workspace) RECORDS NOTHING (QA pass 7 devices-p7-5). A TV that
+         * was reset, or pointed at another server, could still hold the backlog of its OLD pairing
+         * and replayed it on its first registration here, before a code was even entered: rows with
+         * workspace_id null, timed before this device existed, that showed in the screen's play list
+         * and not in the Reports summary. Those plays belong to another identity, so they are acked
+         * (the player drops them) and never written.
+         */
+        const owner = db.prepare('SELECT workspace_id FROM devices WHERE id = ?').get(device_id);
+        if (!owner || !owner.workspace_id) {
+          ctx.reply('device:play-offline-ack', { received: plays.length, written: 0, rejected: plays.length, unpaired: true });
+          if (plays.length) console.log(`[play] backfill from ${device_id} dropped: ${plays.length} plays from a device with no workspace`);
+          return;
+        }
         let written = 0;
         let rejected = 0;
+        let earliest = null;   // QA devices-p9-3: how far back this flush's evidence reaches
         for (const raw of plays) {
           const p = normalizeBackfillPlay(raw, nowSec);
           if (!p) { rejected++; continue; }
+          if (earliest === null || p.started_at < earliest) earliest = p.started_at;
           // The paused page played offline is not a play either (see the top of this handler).
           if (pausedCard.isPausedCardId(p.widget_id) || pausedCard.isPausedCardId(p.content_id)) continue;
 
@@ -2725,6 +2919,13 @@ const EVENT_APPLIERS = Object.freeze({
          * ran until the next one started.
          */
         const closed = closeStrandedPlays(db, device_id);
+        /*
+         * QA devices-p9-3: and what the maintenance sweep already closed at its ceiling while the
+         * player was still away (it came back after clip length + 60 s). The same evidence shortens
+         * that row to the next play's start; lib/play-backfill.js correctSweptPlays has the bounds.
+         */
+        let corrected = 0;
+        if (earliest !== null) { try { corrected = correctSweptPlays(db, device_id, earliest); } catch (e) { /* never lose the ack */ } }
 
         /*
          * Acked so the player can drop exactly what landed. It keeps its queue until this
@@ -2733,7 +2934,7 @@ const EVENT_APPLIERS = Object.freeze({
          */
         ctx.reply('device:play-offline-ack', { received: plays.length, written, rejected });
         if (plays.length) {
-          console.log(`[play] backfill from ${device_id}: ${plays.length} received, ${written} written, ${rejected} rejected, ${closed} stranded closed`);
+          console.log(`[play] backfill from ${device_id}: ${plays.length} received, ${written} written, ${rejected} rejected, ${closed} stranded closed${corrected ? `, ${corrected} swept corrected` : ''}`);
         }
       } else if (event === 'play_end') {
         // A widget play is closed by its widget id. Binding content_id to BOTH columns meant a
@@ -2758,10 +2959,11 @@ const EVENT_APPLIERS = Object.freeze({
          * completed=0, which is why the player also sends completed:false.
          */
         if (data.skipped === true) { retractSkippedPlay(device_id, data, Math.floor(eventTimeMs(data, ctx) / 1000)); return; }
-        const known = takeOpenPlay(device_id, content_id || null, widget_id || content_id || null);
+        // A zone's end (QA fresh-4) closes that zone's row only; an end with no zone matches any, as before.
+        const known = takeOpenPlay(device_id, content_id || null, widget_id || content_id || null, zone_id || null);
         const endSec = Math.floor(eventTimeMs(data, ctx) / 1000);
         if (known != null) _closePlayById.run(endSec, endSec, completed ? 1 : 0, known);
-        else _closePlay.run(endSec, endSec, completed ? 1 : 0, device_id, content_id || null, widget_id || content_id || null);
+        else _closePlay.run(endSec, endSec, completed ? 1 : 0, device_id, content_id || null, widget_id || content_id || null, zone_id || null, zone_id || null);
       }
     } catch (err) {
       // Include the identifiers. Without them this is undiagnosable in production: it
@@ -2878,6 +3080,7 @@ module.exports = function setupDeviceSocket(io) {
   const deviceNs = io.of('/device');
   _dashboardNsRef = io.of('/dashboard');   // so ingestScreenshot() can relay from an HTTP route too
   _deviceNsRef = deviceNs;
+  require('../lib/deleted-screens').setDeviceNamespace(deviceNs);   // tenant deletes tell their screens
   /*
    * Screen verification asks for its own occasional screenshot, through exactly the path the
    * dashboard's button uses (dashboardSocket 'dashboard:request-screenshot'): only to a screen
@@ -3015,7 +3218,7 @@ module.exports = function setupDeviceSocket(io) {
     /** The top-level register fields the identity/capability helpers read, forwarded as-is. */
     function pickIdentityFields(data) {
       const out = {};
-      for (const k of ['client_type', 'client_version', 'contract_version', 'platform', 'capabilities',
+      for (const k of ['client_type', 'client_version', 'contract_version', 'platform', 'capabilities', 'missing_video_codecs',
                        'bs_model', 'bs_serial', 'bs_os_version', 'bs_screen', 'bs_edid']) {
         if (data && data[k] !== undefined) out[k] = data[k];
       }
@@ -3096,7 +3299,7 @@ module.exports = function setupDeviceSocket(io) {
         heartbeat.registerConnection(out.device_id, socket.id);
         socket.join(out.device_id);
         socket.emit('device:registered', { device_id: out.device_id, device_token: out.device_token, status: 'provisioning' });
-        console.log(`[replica] new screen ${out.device_id} provisioned on ${edge.peer_node_id} (code ${pairing_code})`);
+        console.log(`[replica] new screen ${out.device_id} provisioned on ${edge.peer_node_id}`);
         return;
       }
 
@@ -3152,8 +3355,12 @@ module.exports = function setupDeviceSocket(io) {
           .run(getClientIp(socket), device_id);
         emitToDeviceWorkspace(dashboardNs, device_id, 'dashboard:device-status', { device_id, status: 'online', liveness: heartbeat.livenessFor(device_id) });
       }
-      socket.emit('device:registered', { device_id, device_token, status: 'online' });
       const paired = replica.row ? !!replica.row.user_id : !!verdict.paired;
+      // An unclaimed screen is still provisioning (QA tv2-1): see the local reconnect path. Only when
+      // we KNOW it is unclaimed: a cached verdict (a refresh, or the primary unreachable) carries no
+      // paired field, and telling a claimed screen 'provisioning' would put its pairing card up.
+      const knownUnclaimed = replica.row ? !replica.row.user_id : verdict.paired === false;
+      socket.emit('device:registered', { device_id, device_token, status: knownUnclaimed ? 'provisioning' : 'online' });
       if (paired) socket.emit('device:paired', { device_id, name: (replica.row && replica.row.name) || verdict.name || 'Display' });
       // Assignments and media come from the mirror; an unclaimed screen has nothing yet.
       socket.emit('device:playlist-update', previewRefresh.seen(device_id, replica.row ? buildPlaylistPayload(device_id) : { assignments: [], provisioning: true }));
@@ -3170,6 +3377,15 @@ module.exports = function setupDeviceSocket(io) {
     socket.on('device:register', (data) => {
       // `let`, because the enrolment-key exchange below may fill in device_id/device_token.
       let { pairing_code, device_id, device_token, device_info, fingerprint, hw_fingerprint } = data;
+      // A pairing code is exactly six digits (lib/numeric-code isPairingCode). A number is accepted
+      // as its digits; anything else (markup, a long string) is refused here, before any lookup,
+      // insert or log line can see it. Every player generates 100000..999999, so none is affected.
+      if (typeof pairing_code === 'number' && Number.isInteger(pairing_code)) pairing_code = String(pairing_code);
+      if (pairing_code !== undefined && pairing_code !== null && pairing_code !== ''
+          && !require('../lib/numeric-code').isPairingCode(pairing_code)) {
+        socket.emit('device:auth-error', { error: 'Invalid pairing code.', reason: 'invalid_pairing_code', retry: false });
+        return;
+      }
       // 3.0 mirrors: which install this socket is, so a later `?k=` register can tell "the same
       // browser reconnecting" from "the link opened somewhere else" (mirrorDecision).
       if (typeof fingerprint === 'string' && fingerprint) socket.data.stFingerprint = fingerprint.slice(0, 200);
@@ -3587,7 +3803,7 @@ module.exports = function setupDeviceSocket(io) {
                 if (pairing_code === oldDevice.pairing_code) {
                   const newToken = generateDeviceToken();
                   db.prepare('UPDATE devices SET device_token = ? WHERE id = ?').run(newToken, existing.device_id);
-                  console.log(`Fingerprint match: adopting UNCLAIMED same-code row ${existing.device_id} (code ${pairing_code}) instead of re-provisioning`);
+                  console.log(`Fingerprint match: adopting UNCLAIMED same-code row ${existing.device_id} instead of re-provisioning`);
                   authenticated = true;
                   // Cancel any pending offline timer - device is back in the grace window
                   if (pendingOfflines.has(existing.device_id)) {
@@ -3597,7 +3813,9 @@ module.exports = function setupDeviceSocket(io) {
                   evictPriorSocket(existing.device_id, socket.id);
                   db.prepare("UPDATE devices SET status = 'online', last_heartbeat = strftime('%s','now'), ip_address = ?, updated_at = strftime('%s','now'), offline_reason = NULL, offline_reason_at = NULL, offline_detail = NULL WHERE id = ?")
                     .run(getClientIp(socket), existing.device_id);
-                  socket.emit('device:registered', { device_id: existing.device_id, device_token: newToken, status: 'online',
+                  // status 'provisioning': the row is unclaimed, so the player must keep (or put back) its
+                  // pairing card. Tizen shows the card only on 'provisioning' (QA tv2-1).
+                  socket.emit('device:registered', { device_id: existing.device_id, device_token: newToken, status: 'provisioning',
                     pair_link: pairLink.forSocket(pairing_code, socket.handshake) || undefined });   // #962
                   // No device:paired — the row is unclaimed; the player stays on the pairing screen
                   // showing its (still-valid) code for the operator to claim.
@@ -3780,7 +3998,13 @@ module.exports = function setupDeviceSocket(io) {
           try { require('../lib/ota-breaker').forgiveDevice(device_id); } catch (_) { /* non-fatal */ }
           // #962: a screen that is still unclaimed keeps its code, so it keeps its QR deep link too.
           const pairLinkOut = !device.user_id && device.pairing_code ? pairLink.forSocket(device.pairing_code, socket.handshake) : null;
-          socket.emit('device:registered', { device_id, device_token: tokenToSend, status: 'online', pair_link: pairLinkOut || undefined });
+          // QA tv2-1: an UNCLAIMED screen that reconnects with its id/token is still provisioning. It
+          // used to be told 'online', and the Tizen app (which shows its pairing card only on
+          // 'provisioning') then booted to an empty stage with no code to claim after a power cycle.
+          // Every other player keys off its own paired flag (web, Android, native, BrightSign, SSSP3)
+          // or treats 'provisioning' as "not paired" (Roku), which is exactly true here. A claimed
+          // screen still gets 'online' and the device:paired below.
+          socket.emit('device:registered', { device_id, device_token: tokenToSend, status: device.user_id ? 'online' : 'provisioning', pair_link: pairLinkOut || undefined });
           // 3.0 screen share: remember the address this screen reaches us on (its QR) and send its
           // meeting-room code if it shows one. No-op for every screen with the code off.
           try { require('../lib/screen-share').onDeviceRegistered(device_id, socket.handshake); } catch (_) { /* never block register */ }
@@ -3855,8 +4079,12 @@ module.exports = function setupDeviceSocket(io) {
               WHERE dgm.device_id = ? AND g.sync_enabled = 1 AND g.playlist_id IS NOT NULL
             `).all(device_id);
             for (const group of syncGroups) {
-              for (const m of groupSyncMembers(group)) {
-                if (m.id !== device_id) commandQueue.queueOrEmitPlaylistUpdate(deviceNs, m.id, buildPlaylistPayload);
+              // Every cohort (regression-p3-4): a split group has a leader in each.
+              const seen = new Set();
+              for (const key of corpResolve.groupSyncKeys(db, group)) {
+                for (const m of groupSyncMembers(group, String(key).split('|')[0])) {
+                  if (m.id !== device_id && !seen.has(m.id)) { seen.add(m.id); commandQueue.queueOrEmitPlaylistUpdate(deviceNs, m.id, buildPlaylistPayload); }
+                }
               }
             }
           } catch (e) { console.error('Group sync re-push failed:', e.message); }
@@ -3898,7 +4126,7 @@ module.exports = function setupDeviceSocket(io) {
           // without this every new screen looked like its platform's baseline at that moment.
           applyCapabilities(id, data);
         } catch (e) {
-          console.warn(`Provisioning rejected for pairing_code ${pairing_code} from ${getClientIp(socket)}: ${e.message}`);
+          console.warn(`Provisioning rejected from ${getClientIp(socket)}: ${e.message}`);
           socket.emit('device:auth-error', { error: 'Registration failed, please retry.', reason: 'register_failed', retry: true });
           return;
         }
@@ -3936,7 +4164,7 @@ module.exports = function setupDeviceSocket(io) {
         // platform_admin pairing view.
         emitToDeviceWorkspace(dashboardNs, id, 'dashboard:device-added',
           require('../lib/device-sanitize').stripDeviceSecretsForList(db.prepare('SELECT * FROM devices WHERE id = ?').get(id)));
-        console.log(`New device registered: ${id} with pairing code: ${pairing_code}`);
+        console.log(`New device registered: ${id}`);
       }
     });
 
@@ -3974,7 +4202,7 @@ module.exports = function setupDeviceSocket(io) {
         }
         return;
       }
-      if (kind === 'playback-state') return emitToDeviceWorkspace(dashboardNs, deviceId, 'dashboard:playback-state', { ...(data || {}), device_id: deviceId });
+      if (kind === 'playback-state') return emitToDeviceWorkspace(dashboardNs, deviceId, 'dashboard:playback-state', playbackStateFor(deviceId, data));
       if (kind === 'content-ack') return emitToDeviceWorkspace(dashboardNs, deviceId, 'dashboard:content-ack', { device_id: deviceId, content_id: data && data.content_id, status: data && data.status });
       if (kind === 'shell-result') return emitToShellUsers(dashboardNs, deviceId, 'dashboard:shell-result', { device_id: deviceId, cmd: String((data && data.cmd) || '').slice(0, 500), output: String((data && data.output) || '').slice(0, 8000), exit: data && data.exit });
       if (kind === 'log') return emitToShellUsers(dashboardNs, deviceId, 'dashboard:device-log', { device_id: deviceId, tag: String((data && data.tag) || '').slice(0, 64), level: String((data && data.level) || 'd').slice(0, 8), message: String((data && data.message) || '').slice(0, 2000), ts: Date.now() });
@@ -4204,10 +4432,27 @@ module.exports = function setupDeviceSocket(io) {
     socket.on('group:sync', (data) => {
       if (!requireDeviceAuth()) return;
       if (!data?.group_id) return;
-      const group = db.prepare('SELECT id, sync_enabled, playlist_id FROM device_groups WHERE id = ?').get(data.group_id);
+      const group = db.prepare('SELECT id, sync_enabled, playlist_id, leader_device_id FROM device_groups WHERE id = ?').get(data.group_id);
       if (!groupSenderEligible(group)) return;
-      const payload = { ...data, device_id: currentDeviceId };
-      for (const m of groupSyncMembers(group)) {
+      /*
+       * ONLY THE ELECTED LEADER SETS THE GROUP'S POSITION, as wall:sync does. Membership alone let
+       * any member (one whose device token leaked, say) broadcast its own index and position, and
+       * every follower jumped to it. Players emit only when group_sync.is_leader, and is_leader comes
+       * from this same resolveGroupLeader, so a real group loses nothing. Only the fields the
+       * players send and read are relayed, never the sender's whole object.
+       */
+      // Within the sender's own cohort (regression-p3-4): its leader, and only its members.
+      const cohort = corpResolve.resolvedPlaylistOf(db, currentDeviceId);
+      if (resolveGroupLeader(group, cohort) !== currentDeviceId) return;
+      const payload = {
+        group_id: group.id,
+        device_id: currentDeviceId,
+        content_id: typeof data.content_id === 'string' ? data.content_id : null,
+      };
+      if (Number.isInteger(data.current_index)) payload.current_index = data.current_index;
+      if (Number.isFinite(data.position_sec)) payload.position_sec = data.position_sec;
+      if (Number.isFinite(data.sent_at)) payload.sent_at = data.sent_at;
+      for (const m of groupSyncMembers(group, cohort)) {
         if (m.id !== currentDeviceId) deviceNs.to(m.id).emit('group:sync', payload);
       }
     });
@@ -4219,7 +4464,7 @@ module.exports = function setupDeviceSocket(io) {
       if (!data?.group_id) return;
       const group = db.prepare('SELECT id, sync_enabled, playlist_id, leader_device_id FROM device_groups WHERE id = ?').get(data.group_id);
       if (!groupSenderEligible(group)) return;
-      const leaderId = resolveGroupLeader(group);
+      const leaderId = resolveGroupLeader(group, corpResolve.resolvedPlaylistOf(db, currentDeviceId));
       if (!leaderId || leaderId === currentDeviceId) return;
       deviceNs.to(leaderId).emit('group:sync-request', { group_id: group.id, requested_by: currentDeviceId });
     });
@@ -4327,7 +4572,10 @@ module.exports.attachDataSourceBag = attachDataSourceBag;   // the dashboard pre
 module.exports.validateDeviceToken = validateDeviceToken;
 module.exports.__applyHardwareIdentity = applyHardwareIdentity;
 module.exports.__applyDeviceInfo = applyDeviceInfo;
+module.exports.__applyCapabilities = applyCapabilities;   // tests: the capability + missing-codec report
+module.exports.__playbackStateFor = playbackStateFor;   // tests: QA hands4-1
 module.exports.__hasPendingOffline = (deviceId) => pendingOfflines.has(deviceId);
+module.exports.__asInteractiveSlides = asInteractiveSlides;   // tests: with an origin of their choosing
 module.exports.__refreshWidgetRevs = refreshWidgetRevs;
 module.exports.__pendingOfflineCount = () => pendingOfflines.size;
 module.exports.__evictedSize = () => evictedSockets.size;

@@ -7,6 +7,8 @@ import { showToast } from '../components/toast.js';
 import { esc, livenessBadge, isPlatformAdmin, screenshotUrl, compareVersions, canWrite, hydrateAuthImages } from '../utils.js';
 import { mountWallLive } from '../components/wall-live.js';
 import { t, tn } from '../i18n.js';
+import { confirmDialog, promptDialog } from '../components/library/dialog.js';
+import { dismissable } from '../components/transient-overlay.js';
 import * as gettingStarted from '../components/getting-started.js';
 import { healthWarningText, healthIcon, markedWarnings, worstLevel } from '../components/device-health.js';
 import * as whatsNew from '../components/whats-new.js';
@@ -22,6 +24,9 @@ import * as cui from '../components/corporate-ui.js';
 import { openDeviceMoveDialog } from '../components/device-move-dialog.js';
 import * as screenVerify from '../components/screen-verify.js';
 import { wireGroupShareButtons } from '../components/screen-share.js';   // 3.0 multi share
+import { mountEmergencyBanner, openRaiseEmergencyDialog } from '../components/emergency-now.js';
+import { mountChangesRequested } from '../components/changes-requested-home.js';
+import { isPageHiddenNow, isPageReadonlyNow } from '../lib/hidden-pages.js';
 
 const DESTRUCTIVE_COMMANDS = ['reboot', 'shutdown'];
 // Command types only — labels resolved through t('dashboard.cmd.<type>')
@@ -54,6 +59,13 @@ let statusHandler = null;
 let screenshotHandler = null;
 let refreshInterval = null;
 let playbackHandler = null;
+let playbackStateHandler = null;
+// QA verify-2: imported screens waiting for a player (GET /devices waiting_for_player), offered in
+// Add screen as "Takes the place of"; and the view's opener for that dialog, for the card button.
+let waitingScreens = [];
+// QA pass 7: offline screens that had a player; a new player can replace one (a dead panel).
+let replaceableScreens = [];
+let openAddDeviceDialog = null;
 let progressTickInterval = null;
 let wallChangedHandler = null;
 let connectedHandler = null;
@@ -131,6 +143,29 @@ function renderProgressFor(deviceId) {
 //
 // Re-run after any render that replaces card markup; the orientation rides on the card so the
 // socket handler can re-frame a single card without re-reading the device list.
+/*
+ * A card opens its screen (or wall) on click; the drag handle, the select box and the links inside
+ * a card keep the click to themselves. Listeners, not inline onclick: the dashboard's CSP has
+ * script-src-attr 'none'. Runs from frameCardScreenshots, which every card render goes through;
+ * the flag keeps a second pass over the same markup from binding twice.
+ */
+function wireCardClicks(root) {
+  const scope = root || document;
+  scope.querySelectorAll('[data-card-href]:not([data-click-wired])').forEach((el) => {
+    el.dataset.clickWired = '1';
+    el.addEventListener('click', () => { window.location.hash = el.dataset.cardHref; });
+  });
+  scope.querySelectorAll('[data-stop-click]:not([data-click-wired])').forEach((el) => {
+    el.dataset.clickWired = '1';
+    el.addEventListener('click', (e) => e.stopPropagation());
+  });
+  // A waiting imported screen's "Pair a player": Add screen, with this screen already chosen.
+  scope.querySelectorAll('[data-pair-waiting]:not([data-click-wired])').forEach((el) => {
+    el.dataset.clickWired = '1';
+    el.addEventListener('click', (e) => { e.stopPropagation(); if (openAddDeviceDialog) openAddDeviceDialog(el.dataset.pairWaiting); });
+  });
+}
+
 function frameCard(stage) {
   const img = stage && stage.querySelector('img');
   if (img) frameDeviceOutput(stage, img, stage.dataset.orientation);
@@ -138,6 +173,7 @@ function frameCard(stage) {
 
 function frameCardScreenshots(root) {
   (root || document).querySelectorAll('.device-card-preview[data-orientation]').forEach(frameCard);
+  wireCardClicks(root);
   // GHSA-rvxj (D): card screenshots are data-auth-src (Bearer fetch), never a token in the URL.
   // Every render that replaces card markup already comes through here.
   hydrateAuthImages(root || document);
@@ -260,9 +296,9 @@ function renderDeviceCard(device) {
   const realBattery = device.battery_level !== null && device.battery_level !== undefined
     && !(Number(device.battery_level) === 0 && !device.battery_charging);
   return `
-    <div class="device-card${checked ? ' selected' : ''}" draggable="true" data-device-id="${device.id}" data-device-name="${esc(device.name)}" data-can-screenshot="${canShot ? '1' : '0'}" data-app-version="${esc(device.app_version || '')}" data-behind="${behind ? '1' : '0'}" data-tags="${esc((Array.isArray(device.tags) ? device.tags : []).join(' '))}" onclick="window.location.hash='/device/${device.id}'">
-      <span class="device-card-drag" title="${esc(t('dashboard.drag_to_reorder'))}" onclick="event.stopPropagation()">⠿</span>
-      <label class="device-card-select" title="${t('dashboard.select_for_wall')}" onclick="event.stopPropagation()">
+    <div class="device-card${checked ? ' selected' : ''}" draggable="true" data-device-id="${device.id}" data-device-name="${esc(device.name)}" data-can-screenshot="${canShot ? '1' : '0'}" data-app-version="${esc(device.app_version || '')}" data-behind="${behind ? '1' : '0'}" data-tags="${esc((Array.isArray(device.tags) ? device.tags : []).join(' '))}" data-card-href="/device/${esc(device.id)}">
+      <span class="device-card-drag" title="${esc(t('dashboard.drag_to_reorder'))}" data-stop-click>⠿</span>
+      <label class="device-card-select" title="${t('dashboard.select_for_wall')}" data-stop-click>
         <input type="checkbox" class="device-select-cb" data-device-id="${device.id}"${checked ? ' checked' : ''}>
       </label>
       <div class="device-card-preview" id="preview-${device.id}" data-orientation="${esc(device.orientation || 'landscape')}">
@@ -284,9 +320,14 @@ function renderDeviceCard(device) {
         <div class="device-card-status is-liveness">
           ${(() => { const b = livenessBadge(device, { short: true }); return `<span class="device-status-badge ${b.state}" data-liveness="${b.state}" data-offline-reason="${esc(b.reason)}"${b.title ? ` title="${esc(b.title)}"` : ''}>${esc(b.label)}</span>`; })()}
         </div>
-        ${device.status === 'provisioning' && device.pairing_code ? `
+        ${device.waiting_for_player ? `
+        <div class="device-card-waiting" style="position:absolute;bottom:8px;left:50%;transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;gap:6px;background:rgba(0,0,0,0.85);color:#f59e0b;padding:6px 12px;border-radius:6px;font-size:12px;font-weight:600;white-space:nowrap">
+          <span>${esc(t('dashboard.waiting_for_player'))}</span>
+          ${canWrite() ? `<button type="button" class="btn btn-primary btn-sm" data-pair-waiting="${esc(device.id)}">${esc(t('dashboard.pair_player_btn'))}</button>` : ''}
+        </div>` : ''}
+        ${device.status === 'provisioning' && device.pairing_code && !device.waiting_for_player ? `
         <div style="position:absolute;bottom:8px;left:50%;transform:translateX(-50%);background:rgba(0,0,0,0.85);color:#f59e0b;padding:4px 12px;border-radius:6px;font-size:13px;font-weight:600;letter-spacing:2px;font-family:monospace">
-          ${device.pairing_code}
+          ${esc(device.pairing_code)}
         </div>` : ''}
         <div class="device-card-progress" id="progress-${device.id}" style="display:none">
           <div class="device-card-progress-label"><span class="dcp-name"></span><span class="dcp-time"></span></div>
@@ -304,7 +345,7 @@ function renderDeviceCard(device) {
         <div class="device-card-verify" data-sv-device="${esc(device.id)}"></div>${Array.isArray(device.tags) && device.tags.length ? `
         <div class="device-card-tags" style="display:flex;flex-wrap:wrap;gap:4px;margin-top:2px">${device.tags.slice(0, 4).map((tg) => `<span style="font-size:10px;color:var(--text-secondary);background:var(--bg-primary);padding:1px 6px;border-radius:8px">#${esc(tg)}</span>`).join('')}${device.tags.length > 4 ? `<span style="font-size:10px;color:var(--text-muted)">+${device.tags.length - 4}</span>` : ''}</div>` : ''}
         ${device.plan_paused ? (plansVisible()
-          ? `<a class="device-plan-paused" href="#/billing?from=paused_screen" onclick="event.stopPropagation()">⏸ ${esc(t(device.plan_paused.reason === 'trial_expired' ? 'dashboard.plan_paused.trial_expired' : 'dashboard.plan_paused.device_limit'))}</a>`
+          ? `<a class="device-plan-paused" href="#/billing?from=paused_screen" data-stop-click>⏸ ${esc(t(device.plan_paused.reason === 'trial_expired' ? 'dashboard.plan_paused.trial_expired' : 'dashboard.plan_paused.device_limit'))}</a>`
           : `<span class="device-plan-paused">⏸ ${esc(t('dashboard.plan_paused.device_limit'))}</span>`) : ''}
         ${device.owner_name || device.owner_email ? `<div style="font-size:11px;color:var(--text-muted);margin-bottom:4px">
           <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:-1px">
@@ -327,13 +368,16 @@ function renderDeviceCard(device) {
               <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/>
             </svg>
             v${esc(String(device.app_version).replace(/^v/, ''))}${behind ? ' ↓' : ''}
+          </div>` : ''}${device.ota_failure_current && device.ota_failure_current.code === 'signature_mismatch' ? `
+          <div class="meta-item" style="color:var(--danger)" title="${esc(t('device.apk.signature_mismatch', { version: device.ota_failure_current.version || '?' }))}">
+            ${esc(t('dashboard.apk_key_mismatch'))}
           </div>` : ''}
           ${realBattery ? `
           <div class="meta-item" data-card-field="battery">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <rect x="1" y="6" width="18" height="12" rx="2" ry="2"/><line x1="23" y1="13" x2="23" y2="11"/>
             </svg>
-            ${device.battery_level}%
+            ${esc(device.battery_level)}%
           </div>` : ''}
           ${device.wifi_rssi ? `
           <div class="meta-item" data-card-field="wifi">
@@ -341,7 +385,7 @@ function renderDeviceCard(device) {
               <path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/>
               <path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/>
             </svg>
-            ${device.wifi_rssi} dBm
+            ${esc(device.wifi_rssi)} dBm
           </div>` : ''}
           ${device.storage_free_mb ? `
           <div class="meta-item" data-card-field="storage">
@@ -354,7 +398,7 @@ function renderDeviceCard(device) {
           ${(isEmbeddedCard(device) && (device.temperature_c != null || device.humidity != null)) ? `
           <div class="meta-item" data-card-field="sensors" title="${device.temperature_c != null ? device.temperature_c + '°C' : ''}${device.temperature_c != null && device.humidity != null ? ' · ' : ''}${device.humidity != null ? esc(t('device.info.humidity_value', { n: device.humidity })) : ''}">
             <span style="font-size:11px;margin-right:2px">🌡️</span>
-            ${device.temperature_c != null ? `${device.temperature_c}°C` : ''}${device.temperature_c != null && device.humidity != null ? ' · ' : ''}${device.humidity != null ? `${device.humidity}%` : ''}
+            ${device.temperature_c != null ? `${esc(device.temperature_c)}°C` : ''}${device.temperature_c != null && device.humidity != null ? ' · ' : ''}${device.humidity != null ? `${esc(device.humidity)}%` : ''}
           </div>` : ''}
         </div>
       </div>
@@ -388,7 +432,7 @@ function renderWallCard(wall) {
   const onlineCount = members.filter(d => d.device_status === 'online').length;
   const allUp = onlineCount === members.length && members.length > 0;
   return `
-    <div class="device-card wall-card" data-wall-id="${wall.id}" onclick="window.location.hash='#/wall/${wall.id}'">
+    <div class="device-card wall-card" data-wall-id="${wall.id}" data-card-href="#/wall/${esc(wall.id)}">
       <div class="device-card-preview wall-card-preview">
         ${(wall.devices || []).length
           ? `<div class="wall-card-live" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:6px"></div>`
@@ -409,16 +453,31 @@ function renderWallCard(wall) {
              device page — being in a wall must not cost device-level visibility. -->
         <div class="wall-card-members" style="display:flex;flex-wrap:wrap;gap:4px;margin-top:8px">
           ${members.map(d => `
-            <a class="wall-card-member" href="#/device/${esc(d.device_id)}" data-member-device-id="${esc(d.device_id)}" onclick="event.stopPropagation()"
+            <a class="wall-card-member" href="#/device/${esc(d.device_id)}" data-member-device-id="${esc(d.device_id)}" data-stop-click
                title="${esc(t('dashboard.wall.member_title', { name: d.device_name, status: d.device_status || 'unknown' }))}"
                style="display:inline-flex;align-items:center;gap:4px;max-width:120px;padding:1px 6px;border:1px solid var(--border);border-radius:10px;font-size:10px;color:var(--text-secondary);text-decoration:none">
               <span class="status-dot ${esc(d.device_status || 'offline')}" style="display:inline-block;flex-shrink:0"></span>
               <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(d.device_name)}</span>
             </a>`).join('')}
         </div>
+        ${wallWaitingStrip(members)}
       </div>
     </div>
   `;
+}
+
+/*
+ * QA pass 6: an imported wall's panels wait for players like any imported screen, but the wall card
+ * replaces their cards, so the "Pair a player" action the import note points at is offered here too
+ * (one per waiting panel, Add screen with that panel already chosen; wired in wireCardClicks).
+ */
+function wallWaitingStrip(members) {
+  const waiting = members.filter((m) => waitingScreens.some((w) => w.id === m.device_id));
+  if (!waiting.length) return '';
+  return `<div class="wall-card-waiting" style="margin-top:8px;font-size:12px">
+    <div style="color:var(--text-secondary);margin-bottom:4px">${esc(t('dashboard.waiting_for_player'))}</div>
+    ${canWrite() ? `<div style="display:flex;flex-wrap:wrap;gap:4px">${waiting.map((m) => `<button type="button" class="btn btn-primary btn-sm" data-pair-waiting="${esc(m.device_id)}" title="${esc(m.device_name)}">${esc(t('dashboard.pair_player_btn'))} (${esc(m.device_name)})</button>`).join('')}</div>` : ''}
+  </div>`;
 }
 
 function getGroupPlaylistLabel(devices, playlists) {
@@ -655,7 +714,9 @@ export function render(container) {
              Admins only, like the move above: the workspace command route enforces it. -->
         ${currentWorkspaceCanAdmin() ? `<button class="btn btn-secondary" id="wsIdentifyBtn" data-advanced-ui title="${esc(t('dashboard.ws_identify_tip'))}">🪪 ${t('dashboard.ws_identify')}</button>` : ''}
         ${currentWorkspaceCanAdmin() ? `<button class="btn btn-secondary" id="wsSetServerUrlBtn" data-advanced-ui title="${t('dashboard.ws_set_server_url_tip')}">🔗 ${t('dashboard.ws_set_server_url')}</button>` : ''}
-        <button class="btn btn-primary" id="addDeviceBtn" ${canWrite() ? '' : 'hidden'}>
+        <!-- QA pass 3 (journey-f2): an emergency alert, one click from the Screens page. -->
+        <button class="btn btn-secondary" id="raiseEmergencyBtn" hidden style="color:#dc2626;border-color:#dc2626">${esc(t('emergency_now.button'))}</button>
+        <button class="btn btn-primary" id="addDeviceBtn" ${canWrite() && !isPageReadonlyNow('dashboard') ? '' : 'hidden'}>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
           </svg>
@@ -663,6 +724,8 @@ export function render(container) {
         </button>
       </div>
     </div>
+    <div id="emergencyLive"></div>
+    <div id="changesRequestedHome"></div>
     <div id="whatsNew"></div>
     <div id="gettingStarted"></div>
       <div id="dashStats" class="dash-stats-row" style="display:flex;gap:12px;margin-bottom:16px"></div>
@@ -731,12 +794,65 @@ export function render(container) {
     }
   });
 
+  // QA pass 3 (journey-f2): while an emergency alert is on the screens, say so here, with End now.
+  const emergencyHost = container.querySelector('#emergencyLive');
+  // QA pass 7 (fresh7-3): the banner shows for everyone who sees Screens, Automation hidden or not
+  // (the server keeps GET /api/automation/emergency open for them). Raise is shown once the server
+  // says this person may raise one (a workspace admin, Automation not hidden: can_raise).
+  mountEmergencyBanner(emergencyHost).then((st) => {
+    const b = container.querySelector('#raiseEmergencyBtn');
+    if (b) b.hidden = !(st && st.can_raise && canWrite('admin') && !isPageHiddenNow('automation'));
+  });
+  container.querySelector('#raiseEmergencyBtn')?.addEventListener('click', async () => {
+    if (await openRaiseEmergencyDialog()) mountEmergencyBanner(emergencyHost);
+  });
+  // QA pass 8: the person's own items a reviewer sent back, with the comment and a link.
+  mountChangesRequested(container.querySelector('#changesRequestedHome'));
+
+  /*
+   * QA verify-2: "Takes the place of". Filled from the waiting imported screens each time the dialog
+   * opens; hidden when there are none. Options are built as elements, so a screen's name is text.
+   */
+  function fillReplacesSelect(preselectId) {
+    const group = document.getElementById('replacesGroup');
+    const sel = document.getElementById('replacesSelect');
+    if (!group || !sel) return;
+    sel.textContent = '';
+    const none = document.createElement('option');
+    none.value = '';
+    none.textContent = t('add_display.replaces_none');
+    sel.appendChild(none);
+    // Two kinds, labelled apart: imported screens waiting for a player, and (QA pass 7) offline
+    // screens that had a player, which this one replaces (a dead screen or wall panel).
+    const addGroup = (label, list, kind) => {
+      if (!list.length) return;
+      const og = document.createElement('optgroup');
+      og.label = label;
+      for (const d of list) {
+        const o = document.createElement('option');
+        o.value = d.id;
+        o.dataset.kind = kind;
+        o.textContent = d.name || d.id;
+        og.appendChild(o);
+      }
+      sel.appendChild(og);
+    };
+    addGroup(t('add_display.replaces_group_waiting'), waitingScreens, 'waiting');
+    addGroup(t('add_display.replaces_group_offline'), replaceableScreens, 'offline');
+    const all = [...waitingScreens, ...replaceableScreens];
+    sel.value = preselectId && all.some((d) => d.id === preselectId) ? preselectId : '';
+    group.style.display = all.length ? '' : 'none';
+    const hint = document.getElementById('replacesOfflineHint');
+    const syncHint = () => { if (hint) hint.style.display = sel.selectedOptions[0]?.dataset.kind === 'offline' ? '' : 'none'; };
+    sel.onchange = syncHint;
+    syncHint();
+  }
+
   const addBtn = container.querySelector('#addDeviceBtn');
-  addBtn.addEventListener('click', () => {
-    // 3.0: Simple view adds a screen with the same step-by-step guide as the first one (open the
-    // player, connect, choose what it shows). Advanced view keeps this dialog and its options.
-    if (isSimpleMode()) { window.location.hash = '#/add-screen'; return; }
-    document.getElementById('addDeviceModal').style.display = 'flex';
+  openAddDeviceDialog = (preselectId) => {
+    const addModal = document.getElementById('addDeviceModal');
+    addModal.style.display = 'flex';
+    dismissable(addModal, () => { addModal.style.display = 'none'; });
     resetAddDeviceDialog();   // #313: a previous create must not leave the dialog on its result panel
     document.getElementById('pairingCodeInput').value = '';
     document.getElementById('deviceNameInput').value = '';
@@ -747,6 +863,13 @@ export function render(container) {
     if (el) el.textContent = serverUrl;
     const tvEl = document.getElementById('addDeviceSmartTvUrl');
     if (tvEl) tvEl.textContent = `${serverUrl}/player`;
+    fillReplacesSelect(preselectId);
+  };
+  addBtn.addEventListener('click', () => {
+    // 3.0: Simple view adds a screen with the same step-by-step guide as the first one (open the
+    // player, connect, choose what it shows). Advanced view keeps this dialog and its options.
+    if (isSimpleMode()) { window.location.hash = '#/add-screen'; return; }
+    openAddDeviceDialog(null);
   });
 
   // #device-owner: provision a fresh/factory-reset Android panel straight from Add Display.
@@ -862,9 +985,14 @@ export function render(container) {
       return;
     }
     try {
-      await api.pairDevice(code, name || undefined);
+      const replacesSel = document.getElementById('replacesSelect');
+      const replaces = replacesSel?.value || undefined;
+      const replacingOffline = replacesSel?.selectedOptions[0]?.dataset.kind === 'offline';
+      if (replacingOffline && !(await confirmDialog({
+        message: t('add_display.replace_confirm', { name: replacesSel.selectedOptions[0].textContent }), danger: true }))) return;
+      await api.pairDevice(code, name || undefined, replaces ? { replaces_device_id: replaces, confirm_replace: replacingOffline } : undefined);
       document.getElementById('addDeviceModal').style.display = 'none';
-      showToast(t('dashboard.toast.display_paired'), 'success');
+      showToast(t(replaces ? 'dashboard.toast.display_replaced' : 'dashboard.toast.display_paired'), 'success');
       loadDashboard();
       // 3.0: the first screen is the moment a trial becomes real; plan-nudges says what is next.
       window.dispatchEvent(new CustomEvent('st:screen-paired'));
@@ -994,7 +1122,7 @@ export function render(container) {
       .map(card => card.dataset.deviceId).filter(id => selectedDeviceIds.has(id));
     try {
       if (groupItem.hasAttribute('data-selection-create-group')) {
-        const name = prompt(t('dashboard.prompt_group_name'))?.trim();
+        const name = (await promptDialog({ label: t('dashboard.prompt_group_name') }))?.trim();
         if (!name) { menu.removeAttribute('open'); return; }
         const group = await api.createGroup(name);
         groupId = group.id;
@@ -1065,6 +1193,19 @@ export function render(container) {
     renderProgressFor(data.device_id);
   };
 
+  /*
+   * QA hands4-1: a player that names what it shows in device:playback-state (the native player in a
+   * multi-zone layout, where no single item's play_start names the screen) labels the card too.
+   * A state without a content_name changes nothing, so the play_start's label stays.
+   */
+  playbackStateHandler = (data) => {
+    if (!data?.device_id || typeof data.content_name !== 'string' || !data.content_name) return;
+    const prev = playbackByDevice.get(data.device_id);
+    if (prev && prev.content_name === data.content_name) return;
+    playbackByDevice.set(data.device_id, { content_name: data.content_name, duration_sec: null, started_at: Date.now() });
+    renderProgressFor(data.device_id);
+  };
+
   wallChangedHandler = () => loadDashboard();
 
   // Re-sync the whole dashboard when our OWN socket (re)connects. Online status is pushed to the
@@ -1084,6 +1225,7 @@ export function render(container) {
   on('device-added', deviceAddedHandler);
   on('device-removed', deviceRemovedHandler);
   on('playback-progress', playbackHandler);
+  on('playback-state', playbackStateHandler);
   on('wall-changed', wallChangedHandler);
   on('connected', connectedHandler);
 
@@ -1135,7 +1277,7 @@ function defaultGridForCount(n) {
 async function createWallFromSelection() {
   const ids = [...selectedDeviceIds];
   if (ids.length < 2) { showToast(t('dashboard.wall.select_two'), 'error'); return; }
-  const name = prompt(t('dashboard.wall.prompt_name'), t('dashboard.wall.default_name', { date: new Date().toLocaleString() }));
+  const name = await promptDialog({ label: t('dashboard.wall.prompt_name'), value: t('dashboard.wall.default_name', { date: new Date().toLocaleString() }) });
   if (!name) return;
   const { cols, rows } = defaultGridForCount(ids.length);
   try {
@@ -1291,6 +1433,8 @@ async function loadDashboard() {
     const seen = new Map();
     for (const d of rawDevices) seen.set(d.id, d);
     const devices = Array.from(seen.values());
+    waitingScreens = devices.filter((d) => d.waiting_for_player);
+    replaceableScreens = devices.filter((d) => d.replaceable_offline);
     // 3.0 display-link mirrors: "+2 mirrors" on an original's card, "Mirror" on each mirror's.
     mirrorCounts = new Map();
     for (const d of devices) if (d.mirror_of) mirrorCounts.set(d.mirror_of, (mirrorCounts.get(d.mirror_of) || 0) + 1);
@@ -1311,7 +1455,9 @@ async function loadDashboard() {
       if (devices.length > 0 && whatsNew.shouldFetch()) {
         try {
           const notes = await whatsNew.fetchNotes();
-          if (notes) whatsNew.render(wnHost, notes);
+          let me = null;
+          try { me = JSON.parse(localStorage.getItem('user') || 'null'); } catch { me = null; }
+          if (notes) whatsNew.render(wnHost, notes, { user: me });
         } catch (_) { /* a release note must never break the dashboard */ }
       }
     }
@@ -1627,9 +1773,9 @@ function attachGroupHandlers(groupsWithDevices) {
       // when a device is in several sync-enabled groups, so a half-move leaves sync ambiguous.
       const others = groupsByDeviceId.get(deviceId) || [];
       if (others.length > 0) {
-        if (!confirm(t('dashboard.confirm_move_to_group', {
+        if (!(await confirmDialog({ message: t('dashboard.confirm_move_to_group', {
           name: deviceName, groups: others.map(g => g.name).join(', '), target: targetGroup.name,
-        }))) return;
+        }) }))) return;
       }
       try {
         // Add first, then drop the old memberships: if the add fails the screen keeps the group it
@@ -1692,7 +1838,7 @@ function attachGroupHandlers(groupsWithDevices) {
       const groupName = e.target.dataset.groupName;
       const playlistName = e.target.options[e.target.selectedIndex].textContent;
 
-      if (!confirm(t('dashboard.confirm_assign_playlist', { playlist: playlistName, group: groupName }))) {
+      if (!(await confirmDialog({ message: t('dashboard.confirm_assign_playlist', { playlist: playlistName, group: groupName }) }))) {
         e.target.value = '';
         return;
       }
@@ -1791,7 +1937,7 @@ function attachGroupHandlers(groupsWithDevices) {
       }
 
       if (DESTRUCTIVE_COMMANDS.includes(type)) {
-        if (!confirm(t('dashboard.confirm_destructive_command', { cmd: cmdLabel.toUpperCase(), n: count, group: groupName }))) {
+        if (!(await confirmDialog({ message: t('dashboard.confirm_destructive_command', { cmd: cmdLabel.toUpperCase(), n: count, group: groupName }), danger: true }))) {
           e.target.value = '';
           return;
         }
@@ -1801,11 +1947,11 @@ function attachGroupHandlers(groupsWithDevices) {
       // group-wide move) before sending. Panels that cannot honour it are skipped and reported.
       let payload;
       if (type === 'set_server_url') {
-        const url = (prompt(t('dashboard.set_server_url_prompt', { n: count, group: groupName }), window.location.origin) || '').trim().replace(/\/+$/, '');
+        const url = ((await promptDialog({ label: t('dashboard.set_server_url_prompt', { n: count, group: groupName }), value: window.location.origin })) || '').trim().replace(/\/+$/, '');
         e.target.value = '';
         if (!url) return;
         if (!/^https?:\/\//i.test(url)) { showToast(t('device.ctl.set_server_url_bad'), 'error'); return; }
-        if (!confirm(t('dashboard.set_server_url_confirm', { url, n: count, group: groupName }))) return;
+        if (!(await confirmDialog({ message: t('dashboard.set_server_url_confirm', { url, n: count, group: groupName }) }))) return;
         payload = { url };
       }
 
@@ -1840,7 +1986,7 @@ function attachGroupHandlers(groupsWithDevices) {
     btn.addEventListener('click', async (e) => {
       e.stopPropagation();
       const id = btn.dataset.groupDelete;
-      if (!confirm(t('dashboard.confirm_delete_group'))) return;
+      if (!(await confirmDialog({ message: t('dashboard.confirm_delete_group'), danger: true }))) return;
       try {
         await cui.withImpactAck((o) => api.deleteGroup(id, o));
         showToast(t('dashboard.toast.group_deleted'), 'success');
@@ -1970,6 +2116,7 @@ export function cleanup() {
   if (screenshotHandler) off('screenshot-ready', screenshotHandler);
   off('verification-state', screenVerify.applyLiveState);
   if (playbackHandler) off('playback-progress', playbackHandler);
+  if (playbackStateHandler) off('playback-state', playbackStateHandler);
   if (wallChangedHandler) off('wall-changed', wallChangedHandler);
   if (connectedHandler) off('connected', connectedHandler);
   off('device-added', () => {});
@@ -1981,6 +2128,8 @@ export function cleanup() {
   statusHandler = null;
   screenshotHandler = null;
   playbackHandler = null;
+  playbackStateHandler = null;
+  openAddDeviceDialog = null;
   wallChangedHandler = null;
   connectedHandler = null;
   refreshInterval = null;

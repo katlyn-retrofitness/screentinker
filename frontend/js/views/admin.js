@@ -3,6 +3,7 @@ import { mountPromotionsAdmin } from '../components/promotions-admin.js';
 import { showToast } from '../components/toast.js';
 import { esc, isPlatformAdmin, amount } from '../utils.js';
 import { t, tn } from '../i18n.js';
+import { confirmDialog, promptDialog } from '../components/library/dialog.js';
 import { pluginFieldsHtml, readPluginFields } from '../lib/plugin-fields.js';
 import { openAddUserModal, addUserSuccessMessage } from '../components/workspace-members-add-user-modal.js';
 import { openManageWorkspacesModal } from '../components/admin-user-workspaces-modal.js';
@@ -98,9 +99,41 @@ export async function render(container, section = 'overview') {
     <nav class="platform-tabs" aria-label="${esc(t('platform.nav_label'))}">
       ${Object.entries(SECTIONS).map(([id, d]) => `<a href="#/platform/${id}" class="platform-tab${id === current ? ' active' : ''}"${id === current ? ' aria-current="page"' : ''}>${esc(t(d.tab))}</a>`).join('')}
     </nav>
+    ${current === 'overview' || current === 'users' ? '<div id="platformRegNotice"></div>' : ''}
     ${def.html()}
   `;
   def.load();
+  if (user.self_hosted === true) showOpenRegistrationNotice(document.getElementById('platformRegNotice'));
+}
+
+/*
+ * QA pass 3 (journey-f4): on a self-hosted server sign-up stays open after setup (the default is
+ * not changed), so a first-time self-hoster did not know that a stranger who can reach the address
+ * can make an account. Say so on Platform > Overview and Users, with how to turn it off.
+ * /api/auth/config's registration_enabled is true here only when DISABLE_REGISTRATION is off (users
+ * exist: this person is signed in).
+ */
+async function showOpenRegistrationNotice(host) {
+  if (!host) return;
+  let cfg = null;
+  try { cfg = await fetch('/api/auth/config').then((r) => (r.ok ? r.json() : null)); } catch { cfg = null; }
+  if (!host.isConnected || !cfg || cfg.registration_enabled !== true) return;
+  const box = document.createElement('div');
+  box.className = 'corp-notice corp-notice-warn';
+  box.dataset.openRegistration = '1';
+  box.style.cssText = 'margin-bottom:16px';
+  const head = document.createElement('strong');
+  head.textContent = t('platform.open_registration.title');
+  const body = document.createElement('div');
+  body.style.cssText = 'margin-top:4px;font-size:13px';
+  body.textContent = t('platform.open_registration.body');
+  const code = document.createElement('code');
+  code.textContent = 'DISABLE_REGISTRATION=true';
+  const how = document.createElement('div');
+  how.style.cssText = 'margin-top:6px;font-size:13px';
+  how.append(document.createTextNode(t('platform.open_registration.how') + ' '), code);
+  box.append(head, body, how);
+  host.replaceChildren(box);
 }
 
 /*
@@ -201,10 +234,11 @@ ${section(t('admin.orgs.title'), `${t('admin.orgs.desc')} ${esc(t('orgov.what_is
     </div>
       ${section(esc(t('platform.system.status_endpoint')), '', `<div id="statusDebugForm">${loading()}</div>`)}
       ${section(esc(t('platform.tvsafe.title')), esc(t('platform.tvsafe.desc')), `<div id="tvSafeForm">${loading()}</div>`)}
+      ${section(esc(t('platform.image_as_video.title')), esc(t('platform.image_as_video.desc')), `<div id="imageAsVideoForm">${loading()}</div>`)}
       <div id="sharePresentersSection">${section(esc(t('screen_share.admin.title')), esc(t('screen_share.admin.desc')), `<div id="sharePresentersForm">${loading()}</div>`)}</div>
       <div id="stockKeysSection">${section(esc(t('stock.admin.title')), esc(t('stock.admin.desc')), `<div id="stockKeysForm">${loading()}</div>`)}</div>
       ${section(esc(t('platform.system.player_debug')), esc(t('platform.system.player_debug_desc')), `<a class="btn btn-secondary" href="#/admin/player-debug">${esc(t('platform.system.player_debug_open'))} &rarr;</a>`)}`,
-    load: () => { loadSystem(); mountInstanceStorage(document.getElementById('instanceStorage')); loadDiagnostics(); wireDiagnostics(); loadStatusDebug(); loadTvSafe(); loadSharePresenters(); loadStockKeys(); },
+    load: () => { loadSystem(); mountInstanceStorage(document.getElementById('instanceStorage')); loadDiagnostics(); wireDiagnostics(); loadStatusDebug(); loadTvSafe(); loadImageAsVideo(); loadSharePresenters(); loadStockKeys(); },
   },
   // 3.0 "Your data, provably" (components/trust-report.js, docs/trust.md): the instance's data
   // handling report, every external host contacted, and the optional public /trust page.
@@ -683,8 +717,8 @@ async function loadSsoOnlyRequests() {
   };
   // Approving RE-OPENS password sign-in for a whole organization, so it is confirmed; rejecting
   // only leaves the safe state in place and is not.
-  host.querySelectorAll('[data-sso-approve]').forEach((b) => b.addEventListener('click', () => {
-    if (window.confirm(t('admin.sso_only.confirm'))) decide(b.dataset.ssoApprove, 'approve');
+  host.querySelectorAll('[data-sso-approve]').forEach((b) => b.addEventListener('click', async () => {
+    if (await confirmDialog({ message: t('admin.sso_only.confirm') })) decide(b.dataset.ssoApprove, 'approve');
   }));
   host.querySelectorAll('[data-sso-reject]').forEach((b) => b.addEventListener('click', () => decide(b.dataset.ssoReject, 'reject')));
 }
@@ -773,7 +807,7 @@ async function loadOrgs() {
   // #951: rename (PUT /api/organizations/:id/name; a platform admin may rename any organization).
   el.querySelectorAll('[data-rename-org]').forEach(btn => btn.addEventListener('click', async () => {
     const id = btn.dataset.renameOrg, old = btn.dataset.orgName;
-    const name = (window.prompt(t('org_rename.prompt', { name: old }), old) || '').trim();
+    const name = ((await promptDialog({ label: t('org_rename.prompt', { name: old }), value: old })) || '').trim();
     if (!name || name === old) return;
     try {
       await api.renameOrganization(id, name);
@@ -796,7 +830,7 @@ async function loadOrgs() {
           // Stripe still charges for it: say which subscriptions, so they can be cancelled or moved there first.
           if (!e || e.code !== 'STRIPE_PAYMENTS') throw e;
           const subs = ((e.body && e.body.subscriptions) || []).map((x) => `  ${x.id}${x.status ? ' (' + x.status + ')' : ''}, ${x.holder === 'owner' ? t('admin.orgs.stripe_owner') : t('admin.orgs.stripe_org')}${x.customer ? ' ' + x.customer : ''}`).join('\n');
-          if (!confirm(`${e.message}\n\n${subs}\n\n${t('admin.orgs.stripe_delete_anyway')}`)) throw new Error(t('admin.orgs.stripe_not_deleted'));
+          if (!(await confirmDialog({ message: `${e.message}\n\n${subs}\n\n${t('admin.orgs.stripe_delete_anyway')}`, danger: true }))) throw new Error(t('admin.orgs.stripe_not_deleted'));
           await api.adminDeleteOrg(id, { acknowledge_stripe: true });
         }
         showToast(t('admin.orgs.org_deleted', { name }), 'success');
@@ -981,7 +1015,7 @@ async function loadUsers() {
     el.querySelectorAll('[data-reset-pw-user]').forEach(btn => {
       btn.onclick = async () => {
         const email = btn.dataset.userEmail;
-        const pw = prompt(t('admin.prompt_reset_password', { email }));
+        const pw = await promptDialog({ label: t('admin.prompt_reset_password', { email }) });
         if (pw === null) return;
         if (pw.length < 8) { showToast(t('admin.toast.password_min_8'), 'error'); return; }
         try {
@@ -1076,7 +1110,7 @@ async function loadTvSafe() {
     </label>
     ${row(t('platform.tvsafe.window'), `<input class="input" id="tvSafeWindow" style="max-width:140px" placeholder="22-6" value="${esc(s.window || '')}">`, t('platform.tvsafe.window_hint'))}
     ${row(t('platform.tvsafe.concurrency'), `<select class="input" id="tvSafeConc" style="width:auto">${[1, 2, 3, 4].map((n) => `<option value="${n}" ${Number(s.concurrency) === n ? 'selected' : ''}>${n}</option>`).join('')}</select>`)}
-    ${row(t('platform.tvsafe.max_cpu'), `<input class="input" type="number" min="10" max="100" id="tvSafeCpu" style="max-width:100px" value="${esc(String(s.max_cpu ?? 70))}">`)}
+    ${row(t('platform.tvsafe.max_cpu'), `<input class="input" type="number" min="10" max="100" id="tvSafeCpu" style="max-width:100px" value="${esc(String(s.max_cpu ?? 70))}">`, t('platform.tvsafe.max_cpu_hint'))}
     ${row(t('platform.tvsafe.minutes'), `<input class="input" type="number" min="0" id="tvSafeMinutes" style="max-width:120px" value="${esc(String(s.org_monthly_minutes ?? 0))}">`)}
     <p style="color:var(--text-muted);font-size:12px;margin:0 0 10px">${esc(t('platform.tvsafe.env_hint'))}</p>
     <button class="btn btn-primary btn-sm" id="tvSafeSave">${esc(t('platform.tvsafe.save'))}</button>`;
@@ -1095,6 +1129,36 @@ async function loadTvSafe() {
     } catch (err) { showToast(err.message, 'error'); }
     finally { btn.disabled = false; }
   };
+}
+
+/*
+ * Image as video (server/lib/image-as-video-variants.js, docs/tv-safe-video.md): failed conversions
+ * of large stills for Android's video plane. They stay failed so an image that exhausts memory is
+ * not converted again at every start; once the cause is fixed, queue them all again here.
+ */
+async function loadImageAsVideo() {
+  const el = document.getElementById('imageAsVideoForm');
+  if (!el) return;
+  // The button stays visible (disabled while nothing has failed) so admins know where it is.
+  const render = (failed) => {
+    const any = failed > 0;
+    el.innerHTML = `
+      <p style="font-size:13px;margin:0 0 4px">${esc(any ? tn('platform.image_as_video.failed', failed) : t('platform.image_as_video.none_failed'))}</p>
+      <p style="color:var(--text-muted);font-size:12px;margin:0 0 8px">${esc(t('platform.image_as_video.failed_hint'))}</p>
+      <button class="btn btn-secondary btn-sm" id="imageAsVideoRetry" ${any ? '' : 'disabled'}>${esc(t('platform.image_as_video.retry'))}</button>`;
+    if (!any) return;
+    document.getElementById('imageAsVideoRetry').onclick = async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        const out = await api.adminRetryImageAsVideo();
+        showToast(tn('platform.image_as_video.requeued', out.requeued || 0), 'success');
+        render(out.failed);
+      } catch (err) { showToast(err.message, 'error'); btn.disabled = false; }
+    };
+  };
+  try { render((await api.adminGetImageAsVideo()).failed); }
+  catch (e) { el.innerHTML = `<p style="color:var(--danger)">${esc(e.message || t('platform.load_failed'))}</p>`; }
 }
 
 /*
@@ -1310,6 +1374,7 @@ async function loadSystem() {
         <button class="btn btn-secondary btn-sm" id="dbBackupBtn">${t('admin.download_db_backup')}</button>
         <a href="/api/status" target="_blank" class="btn btn-secondary btn-sm" style="text-decoration:none">${t('admin.server_status')}</a>
       </div>
+      <p class="form-hint" id="dbBackupNote" style="margin-top:8px;max-width:72ch">${esc(t('admin.db_backup_note'))}</p>
       <div id="updateResult" style="margin-top:12px"></div>
     `;
 
@@ -1339,6 +1404,8 @@ async function loadSystem() {
         a.click();
         a.remove();
         setTimeout(() => URL.revokeObjectURL(obj), 10000);
+        // The file is the database only (X-Backup-Contents): say what else a restore needs.
+        showToast(t('admin.db_backup_note'), 'info');
       } catch (err) {
         showToast(err.message, 'error');
       } finally {
@@ -1373,7 +1440,7 @@ async function loadSystem() {
       const resultEl = document.getElementById('updateResult');
       const target = version.latest_version;
       if (updaterInfo?.available
-          && !confirm(t('admin.update_confirm', { from: version.version, to: target }))) return;
+          && !(await confirmDialog({ message: t('admin.update_confirm', { from: version.version, to: target }) }))) return;
       btn.disabled = true;
       btn.textContent = t('admin.updating');
       try {
@@ -1439,7 +1506,7 @@ function copyText(text) {
 const UPDATE_STATE_KEYS = {
   starting: 'admin.update_state_starting', backup: 'admin.update_state_backup', fetch: 'admin.update_state_fetch',
   pull: 'admin.update_state_fetch', install: 'admin.update_state_install', restart: 'admin.update_state_restart',
-  verify: 'admin.update_state_verify', rollback: 'admin.update_state_rollback', done: 'admin.update_success',
+  verify: 'admin.update_state_verify', players: 'admin.update_state_players', rollback: 'admin.update_state_rollback', done: 'admin.update_success',
   failed: 'admin.update_failed', rolled_back: 'admin.update_rolled_back',
 };
 
@@ -1735,11 +1802,28 @@ async function loadPlugins() {
 
   const post = async (url, extra, okMsg) => {
     try {
-      const res = await fetch(url, {
+      const send = (body) => fetch(url, {
         method: 'POST',
         headers: { ...headers, 'Content-Type': 'application/json' },
-        body: extra ? JSON.stringify(extra) : '{}',
+        body: body ? JSON.stringify(body) : '{}',
       });
+      let res = await send(extra);
+      /*
+       * Disable / unpin of a plugin whose widget is on screens answers 409 PLUGIN_IN_USE with the
+       * counts (QA gaps-10). Say so in a dialog and send it again with confirm only if asked to.
+       */
+      if (res.status === 409) {
+        const e = await res.json().catch(() => ({}));
+        if (e.code !== 'PLUGIN_IN_USE') throw new Error(e.error || String(res.status));
+        const go = await confirmDialog({
+          title: t('admin.plugins.in_use_title'),
+          message: t('admin.plugins.in_use_confirm', { widgets: Number(e.widgets) || 0, screens: Number(e.screens) || 0 }),
+          confirmLabel: t('admin.plugins.in_use_go'),
+          danger: true,
+        });
+        if (!go) return;
+        res = await send({ ...(extra || {}), confirm: true });
+      }
       if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || String(res.status));
       const r = await res.json().catch(() => ({}));
       showToast(okMsg || (r.restart_required ? t('admin.plugins.restart_now') : t('admin.plugins.saved')), 'success');
@@ -1753,9 +1837,9 @@ async function loadPlugins() {
   host.querySelectorAll('[data-plugin-enable]').forEach((b) => b.addEventListener('click', () => toggle(b.dataset.pluginEnable, true)));
   host.querySelectorAll('[data-plugin-disable]').forEach((b) => b.addEventListener('click', () => toggle(b.dataset.pluginDisable, false)));
   host.querySelectorAll('[data-plugin-pin]').forEach((b) => b.addEventListener('click', () => post(`/api/admin/plugins/${encodeURIComponent(b.dataset.pluginPin)}/pin`, null, t('admin.plugins.pinned_ok'))));
-  host.querySelectorAll('[data-plugin-unpin]').forEach((b) => b.addEventListener('click', () => {
+  host.querySelectorAll('[data-plugin-unpin]').forEach((b) => b.addEventListener('click', async () => {
     const plugin = plugins.find((p) => p.id === b.dataset.pluginUnpin);
-    if (plugin && plugin.allowlist_source === 'upload' && !window.confirm(t('admin.plugins.unpin_upload_confirm'))) return;
+    if (plugin && plugin.allowlist_source === 'upload' && !(await confirmDialog({ message: t('admin.plugins.unpin_upload_confirm') }))) return;
     post(`/api/admin/plugins/${encodeURIComponent(b.dataset.pluginUnpin)}/unpin`);
   }));
   host.querySelectorAll('[data-plugin-settings-form]').forEach((form) => {
@@ -1781,7 +1865,7 @@ async function loadPlugins() {
   });
   if (subHost) {
     const approveOne = async (id) => {
-      if (!window.confirm(t('admin.plugins.approve_confirm'))) return;
+      if (!(await confirmDialog({ message: t('admin.plugins.approve_confirm') }))) return;
       try {
         const res = await fetch(`/api/admin/plugins/submissions/${id}/approve`, {
           method: 'POST',
@@ -1790,14 +1874,16 @@ async function loadPlugins() {
         });
         if (res.status === 409) {
           const e = await res.json().catch(() => ({}));
-          if (!window.confirm((e.error ? e.error + '\n\n' : '') + t('admin.plugins.replace_confirm'))) return;
+          if (!(await confirmDialog({ message: (e.error ? e.error + '\n\n' : '') + t('admin.plugins.replace_confirm') }))) return;
           const res2 = await fetch(`/api/admin/plugins/submissions/${id}/approve`, {
             method: 'POST',
             headers: { ...headers, 'Content-Type': 'application/json' },
             body: JSON.stringify({ replace: true }),
           });
           if (!res2.ok) throw new Error((await res2.json().catch(() => ({}))).error || String(res2.status));
-          showToast(t('admin.plugins.approved_ok'), 'success');
+          // A replacement for a loaded plugin runs only after a restart (restart_required).
+          const r2 = await res2.json().catch(() => ({}));
+          showToast(r2.restart_required ? t('admin.plugins.restart_now') : t('admin.plugins.approved_ok'), 'success');
           await loadPlugins();
           return;
         }
@@ -2039,7 +2125,7 @@ async function loadRollouts() {
       </tr>`).join('')}</tbody></table></div>` : `<div class="corp-empty">${esc(t('platform.rollouts.empty'))}</div>`}`;
   host.querySelectorAll('[data-ro]').forEach((b) => b.addEventListener('click', async () => {
     const [family, version, action] = b.dataset.ro.split('|');
-    if ((action === 'halt' || action === 'release') && !confirm(t(`platform.rollouts.confirm.${action}`, { v: version }))) return;
+    if ((action === 'halt' || action === 'release') && !(await confirmDialog({ message: t(`platform.rollouts.confirm.${action}`, { v: version }), danger: action === 'halt' }))) return;
     try { await api.post(`/admin/ota-rollouts/${encodeURIComponent(family)}/${encodeURIComponent(version)}/${action}`, {}); showToast(t('platform.rollouts.done'), 'success'); loadRollouts(); }
     catch (e) { showToast(e.message, 'error'); }
   }));

@@ -250,6 +250,9 @@
   var heartbeatTimer = null;
   var beatCount = 0;
   var authenticated = false; // #118: true only between device:registered and disconnect/auth-error
+  // QA tv2-1: true while the server says this screen is not claimed yet. The pairing card stays up
+  // (a playlist-update must not swap it for the empty stage) until device:paired.
+  var awaitingClaim = false;
   var streamTimer = null;    // #120: dashboard preview streaming interval
   // feat/offline-cause-log: connectivity-report state. Track in-session disconnects so a reconnect can
   // tell the server WHY it was gone (local link lost vs server/upstream unreachable). A browser can't
@@ -386,7 +389,11 @@
       startHeartbeat();
       reportCapabilities(); // #125: surface the fleet-control backend to the dashboard
       pairLink = (data && data.pair_link) || null;   // #962
-      if (data.status === 'provisioning') showPairing();
+      // Unclaimed: 'provisioning' (first register, and since QA tv2-1 every reconnect of an unclaimed
+      // row), or a pair_link, which the server sends only while the row has no owner (an older server
+      // answered such a reconnect 'online', and a relaunched TV showed no code to claim).
+      awaitingClaim = data.status === 'provisioning' || !!pairLink;
+      if (awaitingClaim) showPairing();
       else drawPairQr();
     });
 
@@ -397,12 +404,14 @@
     socket.on('device:heartbeat-ack', function (d) { livenessConfirmed = true; if (d) ingestClockSample(d.server_ms, d.client_ms); });
 
     socket.on('device:paired', function () {
+      awaitingClaim = false;
       del(LS.code); clearToast(); show(elStage);
     });
 
     socket.on('device:unpaired', function (data) {
       del(LS.id); del(LS.token); del(LS.code); del(LS.payload);
       clearOfflinePlan(); // #825: a schedule plan belongs to the pairing that sent it
+      clearOfflinePlays(); // QA pass 7 devices-p7-5: and so does the offline play backlog
       deviceId = null; deviceToken = null;
       // Deleted on the dashboard: nothing it downloaded belongs to a screen any more. ONLY on
       // 'deleted' — the register path's 'not_found' is also what a restored backup or an
@@ -439,6 +448,7 @@
       // Bad/stale token or fingerprint-reclaim block: drop creds and re-pair.
       del(LS.id); del(LS.token); del(LS.payload); // A2: clear cached content when identity is lost
       clearOfflinePlan();                         // #825: and the schedule plan with it
+      clearOfflinePlays();                        // QA pass 7 devices-p7-5: and the offline plays
       deviceId = null; deviceToken = null;
       scheduleRegister(3000);
     });
@@ -565,6 +575,8 @@
         // nothing at all for the one content type people most often want muted.
         if (v) { v.muted = !!data.muted; return; }
         if (item.mime_type === 'video/youtube') player.setYouTubeMuted(!!data.muted);
+        // A portrait clip on AVPlay has no element either: its mute is the TV's (tizen-portrait-mute).
+        else if (player.avActive && !player.isWallFollower()) player._setAvMute(!!data.muted);
       } catch (e) {}
     });
 
@@ -864,17 +876,23 @@
 
   // #125: log the panel's control surface at startup so the dashboard shows whether
   // fleet control is actually wired (backend "none" on web / consumer TV / unsigned).
+  // QA tv3-3: device:registered also answers the ~60 s re-register (FIX C), so post the lines
+  // only when they are new for this device: once per app start, again if a value changes.
+  var lastCapsReport = null;
   function reportCapabilities() {
     try {
       var caps = (window.STDeviceControl && STDeviceControl.capabilities)
         ? STDeviceControl.capabilities() : { backend: 'none', reboot: false, panel: false };
-      reportCmd('info', 'capabilities',
-        'fleet control backend=' + caps.backend + ' reboot=' + caps.reboot + ' panel=' + caps.panel);
+      var capsMsg = 'fleet control backend=' + caps.backend + ' reboot=' + caps.reboot + ' panel=' + caps.panel;
       // A3 observability: the keep-awake fix only actually holds the screen if these APIs resolve on the
       // TV's firmware/signing path. Surface their presence to the dashboard log so Bold can VERIFY on real
       // hardware whether keep-awake is real (vs a silent no-op) — the load-bearing check for the flap fix.
       var ka = 'keep-awake: setScreenSaver=' + !!(window.webapis && webapis.appcommon)
              + ' tizen.power=' + !!(window.tizen && tizen.power);
+      var key = deviceId + '\n' + capsMsg + '\n' + ka;
+      if (key === lastCapsReport) return;
+      lastCapsReport = key;
+      reportCmd('info', 'capabilities', capsMsg);
       reportCmd('info', 'keepawake', ka);
     } catch (e) {}
   }
@@ -885,6 +903,15 @@
   // back to a status card — the same shape as the web player's fallback — while images
   // (same-origin / CORS-ok) capture for real. This gives the dashboard a truthful frame
   // instead of a dead button.
+  // The name on the preview card, same rules as the web player's previewItemName (QA tv2-7,
+  // tv3-2): a widget or an alert card has no filename, and a stream address is never printed.
+  function previewItemName(item) {
+    if (!item) return '';
+    if (item.filename) return item.filename;
+    if (item.widget_name) return item.widget_name;
+    if (item.widget_type === 'cap_alert') return 'Emergency alert';
+    return item.widget_type || item.mime_type || 'content';
+  }
   function captureAndSend() {
     if (!socket || !socket.connected || !deviceId || !authenticated) return;
     var canvas = document.createElement('canvas');
@@ -919,10 +946,17 @@
       if (!captured) {
         ctx.fillStyle = '#111827'; ctx.fillRect(0, 0, 960, 540);
         ctx.fillStyle = '#3b82f6'; ctx.font = 'bold 28px sans-serif'; ctx.textAlign = 'center';
-        ctx.fillText('ScreenTinker (Tizen)', 480, 235);
+        ctx.fillText('ScreenTinker (Tizen)', 480, 225);
         ctx.fillStyle = '#94a3b8'; ctx.font = '16px sans-serif';
-        ctx.fillText('Live preview unavailable for video / YouTube on Tizen', 480, 280);
-        ctx.fillText(new Date().toLocaleTimeString(), 480, 312);
+        // QA tv3-2: name what is on screen (an alert card is not a video), as the web player does.
+        var cur = null;
+        try { cur = player.getCurrentItem(); } catch (e) {}
+        ctx.fillText(cur ? 'Playing: ' + previewItemName(cur) : 'No content', 480, 265);
+        ctx.fillText('Live preview unavailable for this item on Tizen', 480, 293);
+        // The screen's language, not the engine default (Korean on some engines; QA tv3-1).
+        var lang = (navigator.language || (navigator.languages && navigator.languages[0]) || 'en');
+        var stamp; try { stamp = new Date().toLocaleTimeString(lang); } catch (e) { stamp = new Date().toLocaleTimeString('en'); }
+        ctx.fillText(stamp, 480, 321);
       }
     } catch (e) {
       ctx.fillStyle = '#000'; ctx.fillRect(0, 0, 960, 540);
@@ -961,6 +995,8 @@
 
   // ---- playback ----
   var player = new PlaylistPlayer(elStage, function () { return serverUrl.replace(/\/+$/, ''); }, function () { return deviceId || ''; });
+  // QA devices-p5-3: a clip that cannot load while the server is unreachable is skipped promptly.
+  player.isOffline = function () { return !(socket && socket.connected); };
   /* ===================== #299 offline proof-of-play =====================
    * Playback here is offline-native; reporting was not. A play that happened while the socket was
    * down was dropped at this hook and could never be recovered, so an outage left a permanent hole
@@ -1001,10 +1037,46 @@
     console.log('[play] flushed ' + batch.length + ' offline plays, ' + offlinePlays.size() + ' queued');
   }
 
+  /*
+   * QA pass 7 devices-p7-5: the backlog belongs to the pairing that played it. Reset, a change of
+   * server and a lost identity drop it, so it is never replayed under another device identity (it
+   * landed on the new, unpaired screen with no workspace). The schedule plan goes the same way (#825).
+   */
+  function clearOfflinePlays() {
+    offlinePlayOpen = null;
+    var n = offlinePlays.size();
+    try { offlinePlays.clear(); } catch (e) {}
+    try { del(OFFLINE_PLAY_KEY); } catch (e) {}
+    if (n) console.log('[play] offline backlog of the old pairing dropped: ' + n);
+  }
+
   // Proof-of-play: forward the player's device:play-event to the server (populates play_logs / Reports).
   player.onPlayEvent = function (payload) {
     try {
-      if (socket && socket.connected && deviceId) { socket.emit('device:play-event', payload); return; }
+      if (socket && socket.connected && deviceId) {
+        /*
+         * QA pass 7 devices-p7-4: started offline, ended online. The server never saw the start, so
+         * a bare play_end would close nothing and the play was lost (one per outage). Queue it
+         * whole with its real start, then flush, as the web player does. A start online drops any
+         * stale offline start.
+         */
+        if (payload && payload.event === 'play_end' && offlinePlayOpen) {
+          var was = offlinePlayOpen; offlinePlayOpen = null;
+          if (payload.skipped !== true && (was.content_id || null) === (payload.content_id || null) && (was.widget_id || null) === (payload.widget_id || null)) {
+            offlinePlays.add(OfflinePlayQueue.makePlay({
+              client_event_id: OfflinePlayQueue.newId(),
+              content_id: was.content_id, widget_id: was.widget_id, content_name: was.content_name,
+              started_at: was.started_at, ended_at: Math.floor(Date.now() / 1000), completed: !!payload.completed
+            }));
+            persistOfflinePlays();
+            flushOfflinePlays();
+            return;
+          }
+        }
+        if (payload && payload.event === 'play_start') offlinePlayOpen = null;
+        socket.emit('device:play-event', payload);
+        return;
+      }
       /*
        * Offline. Remember the start; complete and queue it when the item is left. An end with no
        * matching start is discarded rather than given an invented start time — a fabricated
@@ -1086,6 +1158,15 @@
   // Multi-zone layout renderer (matches the Android player). app.js picks the renderer
   // per playlist-update from payload.layout; the two never run at once.
   var zoneRenderer = new ZoneRenderer(elStage, function () { return serverUrl.replace(/\/+$/, ''); }, function () { return deviceId || ''; });
+  // QA devices-p5-3 in zones: the same offline test as the full-screen player, and a suspended app
+  // (player.suspend pauses every clip on the shared stage) never counts as a stall.
+  zoneRenderer.isOffline = function () { return !(socket && socket.connected); };
+  zoneRenderer.isHeld = function () { return !!player._suspended; };
+  // QA devices-p6-1: an ordinary layout's zones record proof of play per zone, live only like the web
+  // player's (the offline queue pairs one full-screen start with one end, and is not keyed by zone).
+  zoneRenderer.onPlayEvent = function (payload) {
+    if (socket && socket.connected && deviceId && authenticated) socket.emit('device:play-event', payload);
+  };
   // #162: player and zoneRenderer SHARE the single #stage node. Track who currently owns it so we
   // only blank the OTHER renderer when actually switching modes — never on a same-mode unchanged
   // update, which (combined with each renderer's unchanged-sig short-circuit) used to leave the
@@ -1356,7 +1437,10 @@
       }
     } catch (e) { /* caching must never break the payload path */ }
     // If we have content + we're paired, make sure we're on the stage.
-    if (elPairing.classList.contains('hidden') === false) show(elStage);
+    // Not while the screen is unclaimed (QA tv2-1): the server sends a reconnecting unclaimed
+    // screen its (empty) playlist too, and that used to hide the code it needs to be paired.
+    if (awaitingClaim) { /* the pairing card stays up until device:paired */ }
+    else if (elPairing.classList.contains('hidden') === false) show(elStage);
     else if (elStage.classList.contains('hidden')) show(elStage);
 
     // default/standby content: the server resolves the device's fallback image and sends it top-level
@@ -1484,20 +1568,39 @@
     var v = (elUrl.value || '').trim();
     if (!v) { elSetupStatus.textContent = 'Enter a server URL'; return; }
     if (!/^https?:\/\//i.test(v)) v = 'https://' + v;
-    if (serverUrl && v !== serverUrl) clearOfflinePlan(); // #825: another server's schedule is not this one's
+    // #825: another server's schedule is not this one's; nor are its offline plays (QA pass 7 devices-p7-5).
+    if (serverUrl && v !== serverUrl) { clearOfflinePlan(); clearOfflinePlays(); }
     serverUrl = v; set(LS.url, serverUrl);
     elSetupStatus.className = 'status';
     elSetupStatus.textContent = 'Connecting…';
     connect();
   }
+  /*
+   * The Server URL form, from the stage or the pairing screen. ONE helper for both ways there
+   * (Return > Change server, backToServerPrompt, and the pairing screen's own #resetBtn), because
+   * the two copies drifted twice: the button kept the "Reconnecting…" toast (QA pass 8 devices-p8-4)
+   * and then the form's old "Connecting…" line (QA pass 9 devices-p9-2).
+   * - H4: stop heartbeat/stream/player-loop and a pending register, no dangling timers on setup.
+   * - qa-tv-3: socket.disconnect() fires 'disconnect' synchronously, whose handler puts up a STICKY
+   *   "Reconnecting…". Nothing is reconnecting now (the operator left on purpose), and nothing else
+   *   would clear it until the next connect, so it sat on the setup form. Cleared after the
+   *   disconnect, not before.
+   * - Nothing is connecting either: doConnect's "Connecting…" goes too.
+   */
+  function showServerPrompt() {
+    if (socket) { try { socket.disconnect(); } catch (x) {} }
+    teardownSession();
+    clearToast();
+    elSetupStatus.textContent = ''; elSetupStatus.className = 'status';
+    show(elSetup); elUrl.focus();   // a remote has to land somewhere to type
+  }
   elReset.addEventListener('click', function () {
     del(LS.url); del(LS.id); del(LS.token); del(LS.code); del(LS.payload); del(LS.suspended);
     suspension = null;
     clearOfflinePlan(); // #825
+    clearOfflinePlays(); // QA pass 7 devices-p7-5: never replayed under the next pairing
     deviceId = null; deviceToken = null; serverUrl = null;
-    if (socket) { try { socket.disconnect(); } catch (e) {} }
-    teardownSession(); // H4: stop heartbeat/stream/player-loop + pending register (no dangling timers on setup)
-    show(elSetup); elUrl.focus();   // a remote has to land somewhere to type
+    showServerPrompt();
   });
 
   // TV remote RETURN key (10009).
@@ -1513,14 +1616,12 @@
   function exitApp(reason) {
     stopKeepAwake(); stopWatchdog(); // FIX A/B: clear timers cleanly before the app exits
     sendExitSignal('clean_exit', reason); // exit-signal: operator-initiated exit = confident clean_exit
+    try { if (player) player.avStop(); } catch (x) {}   // never leave the TV muted by a muted AVPlay clip
     try { tizen.application.getCurrentApplication().exit(); } catch (x) {}
   }
   function backToServerPrompt() {
-    if (socket) { try { socket.disconnect(); } catch (x) {} }
-    teardownSession(); // H4: same clean teardown when BACK returns to setup
     elUrl.value = serverUrl || '';
-    elSetupStatus.textContent = ''; elSetupStatus.className = 'status';
-    show(elSetup); elUrl.focus();
+    showServerPrompt();   // the same reset as the pairing screen's Change server
   }
   var elExitDialog = document.getElementById('exitDialog');
   var exitButtons = Array.prototype.slice.call(elExitDialog.querySelectorAll('button'));
@@ -1554,7 +1655,133 @@
       if (!elSetup.classList.contains('hidden')) exitApp('back_key');
       else openExitDialog();
     }
+    // QA tv2-6: arrows and OK reach an interactive slide on the stage (lib/slide-tap.js moves focus
+    // between its tappable elements and opens the focused one). The app keeps focus for Return.
+    if ((e.keyCode === 13 || (e.keyCode >= 37 && e.keyCode <= 40)) && !elStage.classList.contains('hidden')) {
+      if (forwardKeyToSlides(e.keyCode)) e.preventDefault();
+    }
   }, true);
+  /*
+   * QA devices-1: the keys go to ONE slide, the one with KEY FOCUS, not to every slide on the stage
+   * (two interactive slides in two zones both opened a page on one OK). Key focus starts on the
+   * main zone's slide (a zone marked main, else the largest), preferring a slide that has tap
+   * targets (each says how many with st:tap-ready). An arrow that finds nothing more that way in
+   * the slide comes back as st:key-edge, and key focus moves to the nearest slide that way, as
+   * Android's own focus moves between zone WebViews. Same rule as the web player (stKeyFocusFrame).
+   */
+  var keyFocusWin = null;
+  // ...and its zone: a zone that moves between slides gets a new frame (a new window), and key
+  // focus must stay with that zone rather than jump to another that announced its targets first.
+  var keyFocusZone = null;
+  function zoneOf(f) {
+    for (var n = f; n && n.nodeType === 1; n = n.parentNode) if (n.getAttribute && n.getAttribute('data-st-zone') === '1') return n;
+    return null;
+  }
+  var keyTargets = [];   // [{ w: a slide frame's window, n: tap targets it announced }]
+  function isSlideFrame(f) {
+    // A slide from the server, or one replayed from the slide cache (srcdoc, js/player.js).
+    var src = f.getAttribute('src') || '';
+    return (/\/api\/widgets\/[^\/?#]+\/render/.test(src) || f.hasAttribute('srcdoc')) && !!f.contentWindow;
+  }
+  function targetsOf(w) {
+    for (var i = 0; i < keyTargets.length; i++) if (keyTargets[i].w === w) return keyTargets[i].n;
+    return 0;
+  }
+  function shownFrame(el) {
+    for (var n = el; n && n.nodeType === 1; n = n.parentNode) {
+      var cs = window.getComputedStyle(n);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+    }
+    return true;
+  }
+  function inMainZone(el) {
+    for (var n = el; n && n.nodeType === 1; n = n.parentNode) if (n.getAttribute('data-st-main') === '1') return true;
+    return false;
+  }
+  function slideFrames() {
+    var out = [], frames = document.querySelectorAll('iframe');
+    for (var i = 0; i < frames.length; i++) {
+      if (!isSlideFrame(frames[i])) continue;
+      var r = frames[i].getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0 || !shownFrame(frames[i])) continue;
+      out.push({ f: frames[i], w: frames[i].contentWindow, r: r, main: inMainZone(frames[i]) });
+    }
+    return out;
+  }
+  function keyPool(frames) {
+    var withTaps = [];
+    for (var i = 0; i < frames.length; i++) if (targetsOf(frames[i].w) > 0) withTaps.push(frames[i]);
+    return withTaps.length ? withTaps : frames;
+  }
+  function keyFocusFrame(frames) {
+    var i;
+    if (!frames.length) return null;
+    for (i = 0; i < frames.length; i++) if (frames[i].w === keyFocusWin) return frames[i];
+    if (keyFocusZone && document.documentElement.contains(keyFocusZone)) {
+      for (i = 0; i < frames.length; i++) if (zoneOf(frames[i].f) === keyFocusZone) { keyFocusWin = frames[i].w; return frames[i]; }
+    }
+    var pool = keyPool(frames), pick = null;
+    for (i = 0; i < pool.length; i++) if (pool[i].main) { pick = pool[i]; break; }
+    if (!pick) {
+      pick = pool[0];
+      for (i = 1; i < pool.length; i++) if (pool[i].r.width * pool[i].r.height > pick.r.width * pick.r.height) pick = pool[i];
+    }
+    keyFocusWin = pick.w;
+    keyFocusZone = zoneOf(pick.f);
+    return pick;
+  }
+  function nearestFrame(from, dir, frames) {
+    var cx = from.r.left + from.r.width / 2, cy = from.r.top + from.r.height / 2, best = null, bestD = Infinity;
+    for (var i = 0; i < frames.length; i++) {
+      var c = frames[i];
+      if (c === from) continue;
+      var dx = c.r.left + c.r.width / 2 - cx, dy = c.r.top + c.r.height / 2 - cy, main, side;
+      if (dir === 37) { main = -dx; side = dy; } else if (dir === 39) { main = dx; side = dy; } else if (dir === 38) { main = -dy; side = dx; } else { main = dy; side = dx; }
+      if (main <= 1) continue;
+      var d = main + 2 * Math.abs(side);
+      if (d < bestD) { bestD = d; best = c; }
+    }
+    return best;
+  }
+  function keyEdge(fromWin, keyCode) {
+    var frames = slideFrames(), from = null, others = [], i;
+    for (i = 0; i < frames.length; i++) { if (frames[i].w === fromWin) from = frames[i]; else others.push(frames[i]); }
+    if (!from) return;
+    var to = nearestFrame(from, keyCode, keyPool(others));
+    if (!to) return;   // nothing that way: key focus stays where it is
+    try { from.w.postMessage({ type: 'st:key-blur' }, '*'); } catch (e) { /* frame gone */ }
+    keyFocusWin = to.w;
+    keyFocusZone = zoneOf(to.f);
+    // A slide that took real focus gets the keys straight from the engine: hand focus over too.
+    if (document.activeElement && document.activeElement.tagName === 'IFRAME') { try { to.f.focus(); } catch (e) { /* */ } }
+    try { to.w.postMessage({ type: 'st:key', keyCode: keyCode }, '*'); } catch (e) { /* frame gone */ }
+  }
+  window.addEventListener('message', function (ev) {
+    var d = ev && ev.data;
+    if (!d || typeof d !== 'object' || !ev.source || (d.type !== 'st:tap-ready' && d.type !== 'st:key-edge')) return;
+    try {
+      var frames = document.querySelectorAll('iframe'), ours = false, i;
+      for (i = 0; i < frames.length; i++) if (frames[i].contentWindow === ev.source && isSlideFrame(frames[i])) { ours = true; break; }
+      if (!ours) return;
+      if (d.type === 'st:tap-ready') {
+        // Kept to the frames still on the page, so the list never grows with the playlist.
+        var kept = [];
+        for (i = 0; i < keyTargets.length; i++) {
+          for (var j = 0; j < frames.length; j++) if (frames[j].contentWindow === keyTargets[i].w && keyTargets[i].w !== ev.source) { kept.push(keyTargets[i]); break; }
+        }
+        kept.push({ w: ev.source, n: Math.max(0, Number(d.targets) || 0) });
+        keyTargets = kept;
+      } else if (typeof d.keyCode === 'number') keyEdge(ev.source, d.keyCode);
+    } catch (err) { /* a key must never break the player */ }
+  });
+  function forwardKeyToSlides(keyCode) {
+    try {
+      var c = keyFocusFrame(slideFrames());
+      if (!c) return false;
+      c.w.postMessage({ type: 'st:key', keyCode: keyCode }, '*');
+      return true;
+    } catch (err) { return false; /* a key must never break the player */ }
+  }
 
   // ---- boot ----
   // Always reach the server prompt until the display is actually paired. Only a
@@ -1611,6 +1838,11 @@
     sendExitSignal('clean_exit', 'pagehide');
   });
   // @exit-signal-slice:end
+  // tizen-portrait-mute: a muted AVPlay clip holds the TV's own mute; an unload must give it back.
+  window.addEventListener('pagehide', function (ev) {
+    if (ev && ev.persisted) return;
+    try { if (player && player._restoreAvMute) player._restoreAvMute(); } catch (e) {}
+  });
   if (serverUrl && deviceId && deviceToken) {
     // A2: render cached content IMMEDIATELY so a cold-start/offline TV isn't blank while the socket
     // connects (or if it can't). The socket's fresh device:playlist-update replaces it on connect.

@@ -951,7 +951,7 @@ router.post('/promotions', requirePlatformAdmin, async (req, res) => {
     const promo = await promotions.create(req.body, require('../lib/stripe-client').get(), req.user.id);
     res.status(201).json({ promotion: promo });
   } catch (err) {
-    res.status(err.status || 500).json({ error: err.status ? err.message : 'Could not create the sale' });
+    res.status(err.status || 500).json(err.status ? require('../lib/api-errors').errorBody(err.message, err.field) : { error: 'Could not create the sale' });
   }
 });
 
@@ -971,7 +971,7 @@ router.put('/promotions/:id', requirePlatformAdmin, async (req, res) => {
     const out = await promotions.update(req.params.id, req.body, require('../lib/stripe-client').get());
     res.json({ promotion: out.promo, stripe_warning: out.stripeWarning });
   } catch (err) {
-    res.status(err.status || 500).json({ error: err.status ? err.message : 'Could not save the sale' });
+    res.status(err.status || 500).json(err.status ? require('../lib/api-errors').errorBody(err.message, err.field) : { error: 'Could not save the sale' });
   }
 });
 
@@ -1028,6 +1028,19 @@ router.put('/video-variants', requirePlatformAdmin, (req, res) => {
   if (out.error) return res.status(400).json({ error: out.error });
   logActivity(req.user.id, 'admin_set_video_variants', JSON.stringify(out.settings), null, getClientIp(req), null);
   res.json({ settings: out.settings, stats: vv.stats(), self_hosted: !!config.selfHosted });
+});
+
+// ===================== Image as video (lib/image-as-video-variants.js) =====================
+// Platform-admin only: conversions of large stills for Android's video plane that failed. They are
+// not retried on their own; "Retry all" queues them again (e.g. after the server got more memory).
+router.get('/image-as-video', requirePlatformAdmin, (req, res) => {
+  res.json({ failed: require('../lib/image-as-video-variants').failedCount() });
+});
+router.post('/image-as-video/retry', requirePlatformAdmin, (req, res) => {
+  const iav = require('../lib/image-as-video-variants');
+  const requeued = iav.retryFailed();
+  logActivity(req.user.id, 'admin_retry_image_as_video', JSON.stringify({ requeued }), null, getClientIp(req), null);
+  res.json({ requeued, failed: iav.failedCount() });
 });
 
 router.get('/overview', requirePlatformAdmin, (req, res) => {

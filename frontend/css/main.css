@@ -335,6 +335,10 @@ body {
   line-height: 1.4;
 }
 
+/* #1168: a link to the System page for platform admins (app.js updateVersionIndicator). */
+a.version-badge[href] { text-decoration: none; cursor: pointer; }
+a.version-badge[href]:hover, a.version-badge[href]:focus-visible { filter: brightness(1.1); text-decoration: underline; }
+
 .status-dot {
   width: 8px;
   height: 8px;
@@ -409,13 +413,31 @@ body {
 
 /* .btn's display beats the UA [hidden] rule; a hidden button must stay hidden (read-only views). */
 .btn[hidden] { display: none; }
+/* QA pass 3 (journey-3): .nav-link sets display:flex, which beat the UA [hidden] rule, so the
+   "Send feedback" link showed on a server whose feedback loop is off. */
+.nav-link[hidden] { display: none; }
+/* QA pass 3 (journey-2): Settings for a member whose group hides it shows the personal part only. */
+.settings-account-only .settings-section:not([data-personal]) { display: none !important; }
+
+/*
+ * #1179: ONE look for every disabled button in the dashboard: faded by --disabled-opacity, a
+ * not-allowed cursor, no shadow, and no hover effect (every hover rule below is :not(:disabled)).
+ * !important on purpose: the state has to win over a button's own inline style (several views set
+ * cursor:pointer inline). Do not add per-view disabled rules; style the state here.
+ */
+.btn:disabled, .btn[aria-disabled="true"], .btn-icon:disabled, .btn-icon[aria-disabled="true"] {
+  opacity: var(--disabled-opacity) !important;
+  cursor: not-allowed !important;
+  box-shadow: none !important;
+  filter: grayscale(.3);
+}
 
 .btn-primary {
   background: var(--accent);
   color: white;
 }
 
-.btn-primary:hover {
+.btn-primary:hover:not(:disabled) {
   background: var(--accent-hover);
 }
 
@@ -425,7 +447,7 @@ body {
   color: var(--text-primary);
 }
 
-.btn-secondary:hover {
+.btn-secondary:hover:not(:disabled) {
   background: var(--bg-card-hover);
 }
 
@@ -434,7 +456,7 @@ body {
   color: var(--danger-text);
 }
 
-.btn-danger:hover {
+.btn-danger:hover:not(:disabled) {
   background: var(--danger);
   color: white;
 }
@@ -516,7 +538,7 @@ body {
   transition: all var(--transition);
 }
 
-.btn-icon:hover {
+.btn-icon:hover:not(:disabled) {
   background: var(--bg-card);
   color: var(--text-primary);
 }
@@ -817,23 +839,27 @@ body {
 
 /* Eight resize handles, used by both screens and the player */
 .wall-handle {
+  /* Counter-scaled by the canvas zoom (set by video-wall.js), capped at 1x so they never shrink
+     below 10 screen pixels when zoomed out and never grow when zoomed in. */
+  --wall-h: calc(10px * max(1, var(--wall-inv-zoom, 1)));
+  --wall-ho: calc(var(--wall-h) / -2);
   position: absolute;
-  width: 10px;
-  height: 10px;
+  width: var(--wall-h);
+  height: var(--wall-h);
   background: #fff;
-  border: 1px solid #1d4ed8;
+  border: calc(1px * max(1, var(--wall-inv-zoom, 1))) solid #1d4ed8;
   border-radius: 2px;
   z-index: 4;
 }
 .wall-player .wall-handle { border-color: #60a5fa; }
-.wall-handle-nw { top: -5px; left: -5px; cursor: nw-resize; }
-.wall-handle-n  { top: -5px; left: 50%; transform: translateX(-50%); cursor: n-resize; }
-.wall-handle-ne { top: -5px; right: -5px; cursor: ne-resize; }
-.wall-handle-e  { top: 50%; right: -5px; transform: translateY(-50%); cursor: e-resize; }
-.wall-handle-se { bottom: -5px; right: -5px; cursor: se-resize; }
-.wall-handle-s  { bottom: -5px; left: 50%; transform: translateX(-50%); cursor: s-resize; }
-.wall-handle-sw { bottom: -5px; left: -5px; cursor: sw-resize; }
-.wall-handle-w  { top: 50%; left: -5px; transform: translateY(-50%); cursor: w-resize; }
+.wall-handle-nw { top: var(--wall-ho); left: var(--wall-ho); cursor: nw-resize; }
+.wall-handle-n  { top: var(--wall-ho); left: 50%; transform: translateX(-50%); cursor: n-resize; }
+.wall-handle-ne { top: var(--wall-ho); right: var(--wall-ho); cursor: ne-resize; }
+.wall-handle-e  { top: 50%; right: var(--wall-ho); transform: translateY(-50%); cursor: e-resize; }
+.wall-handle-se { bottom: var(--wall-ho); right: var(--wall-ho); cursor: se-resize; }
+.wall-handle-s  { bottom: var(--wall-ho); left: 50%; transform: translateX(-50%); cursor: s-resize; }
+.wall-handle-sw { bottom: var(--wall-ho); left: var(--wall-ho); cursor: sw-resize; }
+.wall-handle-w  { top: 50%; left: var(--wall-ho); transform: translateY(-50%); cursor: w-resize; }
 
 /* Wall editor — legacy cells (kept for migration; new editor uses wall-canvas) */
 .wall-cell {
@@ -2335,7 +2361,6 @@ body {
 .billing-sale-tag { background: #8b5cf6; color: #fff; font-size: 11px; font-weight: 800; letter-spacing: .05em; text-transform: uppercase; padding: 3px 9px; border-radius: 999px; }
 .billing-sale-end { margin-left: auto; color: var(--text-secondary); font-size: 12.5px; }
 .billing-was { color: var(--text-muted); font-weight: 500; font-size: .7em; margin-right: 4px; }
-.promo-form .btn:disabled { opacity: .5; cursor: not-allowed; }
 /* ─── Platform area (views/admin.js, #/platform/<section>) ──────────────────────────────────────
    The platform group is instance-wide administration; a violet accent keeps it visually apart
    from the org- and workspace-scoped groups above it. */
@@ -2463,7 +2488,6 @@ tr[hidden] { display: none; }
 .cleanup-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
 .cleanup-override { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-secondary); margin-left: auto; }
 .cleanup-warn { margin: 12px 0 0; padding: 10px 12px; border-radius: var(--radius); font-size: 13px; color: #fcd34d; background: rgba(245,158,11,.1); border: 1px solid rgba(245,158,11,.3); }
-.cleanup-actions .btn:disabled { opacity: .45; cursor: not-allowed; }
 /* Overview → Needs your attention: expandable items */
 .platform-attention { display: flex; flex-direction: column; gap: 8px; }
 .att { border-radius: var(--radius); border: 1px solid var(--border); overflow: hidden; }
@@ -2493,8 +2517,7 @@ tr[hidden] { display: none; }
 
 /* Primary actions and the active nav link */
 .btn-primary { background: var(--grad-accent); box-shadow: 0 4px 14px color-mix(in srgb, var(--accent-2) 22%, transparent); }
-.btn-primary:hover { background: var(--grad-accent); filter: brightness(1.1); }
-.btn-primary:disabled { filter: none; box-shadow: none; }
+.btn-primary:hover:not(:disabled) { background: var(--grad-accent); filter: brightness(1.1); }
 .nav-link.active { background: var(--grad-accent); box-shadow: 0 4px 14px color-mix(in srgb, var(--accent-2) 25%, transparent); }
 .nav-group-toggle:hover { color: var(--text-primary); }
 
@@ -2672,7 +2695,7 @@ tr[hidden] { display: none; }
 .power-times { display: contents; }
 .power-times[hidden] { display: none; }
 .power-allday-label { display: inline-flex; align-items: center; gap: 6px; }
-.power-schedule-editor input:disabled, .power-schedule-editor .btn:disabled { opacity: .5; cursor: not-allowed; }
+.power-schedule-editor input:disabled { opacity: var(--disabled-opacity); cursor: not-allowed; }
 
 /* Set by /js/nav-prime.js before the first paint, removed by route() where it shows the sidebar:
    the login/reset/onboarding screens never paint a sidebar the router is about to hide. */
@@ -3014,7 +3037,15 @@ a.stock-credit:hover { text-decoration: underline; color: var(--text-secondary);
   padding: 10px 24px; border-bottom: 1px solid var(--border); background: var(--bg-secondary);
 }
 .simple-backbar .simple-switch { min-width: 170px; }
+.simple-backbar-right { display: flex; align-items: center; gap: 12px; }
 .simple-backbar .simple-switch button:not([data-simple-mode]) { cursor: default; }
+
+/* #1153: a page the person's member group made view only (js/components/readonly-banner.js). */
+.readonly-banner {
+  padding: 8px 24px; font-size: 13px; border-bottom: 1px solid var(--border);
+  border-left: 3px solid var(--warning);
+  background: var(--bg-secondary); color: var(--text-secondary);
+}
 
 /* Self-hosted sponsor ask (js/components/plan-nudges.js updateSponsorBanner) */
 .trial-banner--sponsor { border-bottom-color: #db61a2; }
@@ -3584,4 +3615,13 @@ a.stock-credit:hover { text-decoration: underline; color: var(--text-secondary);
 html:not(.has-broadcast) [data-broadcast-only] { display: none !important; }
 
 /* OS updates page (views/os-updates.js): a disabled action must look disabled (offline screen, or nothing to install). */
-.os-updates-body .btn:disabled { opacity: .45; cursor: not-allowed; }
+
+/* Editors with a canvas beside a side panel (layout editor, video wall, slide deck). On a phone the
+   side panel goes under the canvas, so the canvas keeps the screen's width instead of shrinking to a
+   thumbnail, and the slide inspector gets a row of its own instead of covering the stage. */
+@media (max-width: 700px) {
+  .editor-split { flex-direction: column; }
+  .editor-split > * { width: 100% !important; min-width: 0; }
+  .sd-editor-grid { grid-template-columns: 42px minmax(0, 1fr) !important; }
+  .sd-editor-grid > :nth-child(3) { grid-column: 1 / -1; }
+}

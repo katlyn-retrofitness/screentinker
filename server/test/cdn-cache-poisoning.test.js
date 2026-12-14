@@ -34,7 +34,9 @@ before(async () => {
   const logFd = fs.openSync(LOG, 'w');
   proc = spawn('node', ['server.js'], {
     cwd: path.join(__dirname, '..'),
-    env: { ...process.env, DATA_DIR, SELF_HOSTED: 'true', PORT: String(port), NODE_ENV: 'test' },
+    // The hosted cloud: this file is about the marketing homepage behind Cloudflare, which a
+    // self-hosted server does not serve (server.js selfHostedHome sends it to the app).
+    env: { ...process.env, DATA_DIR, SELF_HOSTED: 'false', PORT: String(port), NODE_ENV: 'test' },
     stdio: ['ignore', logFd, logFd],
   });
   let up = false;
@@ -97,4 +99,10 @@ test('real assets and extensionless app paths are unaffected', async () => {
     assert.equal(r.status, 200, p);
     assert.match(r.headers.get('content-type'), /text\/html/, `${p} still gets the app shell`);
   }
+});
+
+test('the hosted landing page is served, exempt from the dashboard CSP (it has inline script)', async () => {
+  const r = await get('/', BROWSER_ACCEPT);
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get('content-security-policy'), null);
 });

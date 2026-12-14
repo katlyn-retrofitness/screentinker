@@ -278,6 +278,8 @@ router.get('/mine', requireAuth, (req, res) => {
       // #951: the owner and organization admins may rename it (PUT /:orgId/name); a copy from another server may not.
       can_rename: (isOwner || role === 'org_admin' || isPlatformRole(req.user.role)) && !copiedHere(o.id),
       needs_new_owner: isOwner,
+      // fresh7-1: leaving stops the API tokens they made here (tokens follow their creator); the dialog says so first.
+      api_tokens: liveTokensOf(req.user.id, db.prepare('SELECT id FROM workspaces WHERE organization_id = ?').all(o.id).map((w) => w.id)).length,
       candidates,
       last_admin_of: blocking,
       // The owner can leave once they pick someone; a sole owner has nobody to pick.
@@ -303,7 +305,7 @@ function takeOutOf(req, org, userId) {
   const wsIds = db.prepare(`SELECT wm.workspace_id AS id FROM workspace_members wm JOIN workspaces w ON w.id = wm.workspace_id
                              WHERE w.organization_id = ? AND wm.user_id = ?`).all(org.id, userId).map((r) => r.id);
   const allWs = db.prepare('SELECT id FROM workspaces WHERE organization_id = ?').all(org.id).map((r) => r.id);
-  let released = null, invites = 0;
+  let released = null, invites = 0, tokens = [];
   db.transaction(() => {
     // Membership first: releaseWorkspaceMember leaves an org owner/admin's rows alone.
     db.prepare('DELETE FROM organization_members WHERE organization_id = ? AND user_id = ?').run(org.id, userId);
@@ -313,14 +315,42 @@ function takeOutOf(req, org, userId) {
     if (allWs.length) {
       released = require('../lib/user-deletion').releaseWorkspaceMember(db, { userId, workspaceIds: allWs });
       invites = cancelInvites(allWs, userId);
+      tokens = stopTokens(userId, allWs);
     }
   })();
   if (released && released.devices_moved) planToScreens(req, [...released.owners, userId]);
   leaveRooms(org.id, userId);
   try { require('../ws/dashboardSocket').tellAccessChanged(userId); } catch (_) { /* best effort */ }
-  return { wsIds, released: released || emptyRelease(), invites };
+  return { wsIds, released: { ...(released || emptyRelease()), api_tokens: tokens }, invites };
 }
-const emptyRelease = () => ({ canva_links: 0, cloud_folders_paused: 0, subscriptions: 0, devices_moved: 0, content_moved: 0, owners: [] });
+const emptyRelease = () => ({ canva_links: 0, cloud_folders_paused: 0, subscriptions: 0, devices_moved: 0, content_moved: 0, owners: [], api_tokens: [] });
+
+/** The API tokens `userId` created in these workspaces and has not revoked: [{ id, name, workspace_id, workspace }]. */
+function liveTokensOf(userId, wsIds) {
+  if (!wsIds.length) return [];
+  return db.prepare(`SELECT t.id, t.name, t.workspace_id, w.name AS workspace FROM api_tokens t JOIN workspaces w ON w.id = t.workspace_id
+                      WHERE t.user_id = ? AND t.revoked_at IS NULL AND t.workspace_id IN (${wsIds.map(() => '?').join(',')})
+                      ORDER BY LOWER(w.name), LOWER(t.name)`).all(userId, ...wsIds);
+}
+
+/*
+ * fresh7-1: TOKENS FOLLOW THEIR CREATOR (lib/tenancy.js refuses a token whose creator lost its
+ * workspace; the owner decided that, and it stays). Leaving, or being removed, therefore stops every
+ * token the person made in this organization. It used to happen silently: the agency feeding three
+ * stores got 403s, the answer and the activity log said nothing, and nobody else could see the
+ * tokens. They are revoked here, explicitly (a later invitation back does not bring them back to
+ * life), their REST-hook subscriptions go, and the caller names them in the answer and the log.
+ * The organization's owner and admins see every token of its workspaces (GET /:orgId/tokens).
+ * Runs inside the caller's transaction.
+ */
+function stopTokens(userId, wsIds) {
+  const tokens = liveTokensOf(userId, wsIds);
+  if (!tokens.length) return [];
+  const ids = tokens.map((t) => t.id);
+  db.prepare(`UPDATE api_tokens SET revoked_at = strftime('%s','now') WHERE id IN (${ids.map(() => '?').join(',')})`).run(...ids);
+  require('../lib/user-deletion').dropTokenSubscriptions(db, ids);
+  return tokens.map((t) => ({ id: t.id, name: t.name, workspace_id: t.workspace_id, workspace: t.workspace }));
+}
 
 /** Pending invites to this person's address in these workspaces: a removed person does not walk back in on one. */
 function cancelInvites(wsIds, userId) {
@@ -340,9 +370,14 @@ function describeRelease(r) {
   if (r.cloud_folders_paused) out.push(`${r.cloud_folders_paused} folder sync${r.cloud_folders_paused === 1 ? '' : 's'} paused`);
   if (r.canva_links) out.push(`${r.canva_links} Canva link${r.canva_links === 1 ? '' : 's'} removed`);
   if (r.subscriptions) out.push(`${r.subscriptions} subscription${r.subscriptions === 1 ? '' : 's'} removed`);
+  const toks = r.api_tokens || [];
+  if (toks.length) {
+    const named = toks.slice(0, 5).map((t) => `${t.name} (${t.workspace})`).join(', ');
+    out.push(`${toks.length} API token${toks.length === 1 ? '' : 's'} stopped: ${named}${toks.length > 5 ? `, and ${toks.length - 5} more` : ''}`);
+  }
   return out.length ? `; ${out.join(', ')}` : '';
 }
-const releaseCounts = (r) => ({ devices_moved: r.devices_moved, content_moved: r.content_moved, cloud_folders_paused: r.cloud_folders_paused, canva_links: r.canva_links, subscriptions: r.subscriptions });
+const releaseCounts = (r) => ({ devices_moved: r.devices_moved, content_moved: r.content_moved, cloud_folders_paused: r.cloud_folders_paused, canva_links: r.canva_links, subscriptions: r.subscriptions, api_tokens_stopped: (r.api_tokens || []).length });
 
 /** Their open dashboards leave the rooms of this organization's workspaces they can no longer reach. */
 function leaveRooms(orgId, userId) {
@@ -386,7 +421,8 @@ router.post('/:orgId/leave', requireAuth, (req, res) => {
   logActivity(me, 'org:member_left', `${org.name} (${wsIds.length} workspace${wsIds.length === 1 ? '' : 's'})${describeRelease(released)}`, null, getClientIp(req));
   const now = db.prepare('SELECT owner_user_id FROM organizations WHERE id = ?').get(org.id);
   res.json({ success: true, organization: { id: org.id, name: org.name }, left_workspaces: wsIds.length,
-    owner: publicUser(db.prepare('SELECT id, name, email FROM users WHERE id = ?').get(now.owner_user_id)) });
+    owner: publicUser(db.prepare('SELECT id, name, email FROM users WHERE id = ?').get(now.owner_user_id)),
+    released: releaseCounts(released), api_tokens_stopped: released.api_tokens });
 });
 
 /*
@@ -474,28 +510,37 @@ router.put('/:orgId/members/:userId/role', requireAuth, loadOrg, (req, res) => {
   const role = req.body && typeof req.body.role === 'string' ? req.body.role : '';
   if (!ORG_ROLES.includes(role)) return res.status(400).json({ error: 'Role must be org_member or org_admin' });
   const target = memberOf(org, req.params.userId);
-  // Only someone with an organization membership has a role to change: this never creates one.
-  if (!target || !target.org_role) return res.status(404).json(NOT_A_MEMBER);
+  // Someone in the organization (peopleIn: an organization membership, or a member of one of its
+  // workspaces). A workspace member invited the ordinary way has no organization membership yet:
+  // giving them an org role creates it, so "ask an org admin to make you an org admin"
+  // (routes/workspaces.js ORG_ADMIN_NEEDED_TO_CREATE) can be done.
+  if (!target) return res.status(404).json(NOT_A_MEMBER);
   if (isOwner(org, target)) {
     return res.status(403).json({ error: 'The owner\'s role cannot be changed. Hand the organization to someone else first (Settings).', code: 'ORG_OWNER' });
   }
+  const creating = !target.org_role;
   if (target.org_role === role) return res.json({ user_id: target.id, role, changed: false });
   if (scimManaged(org.id, target.id)) return res.status(409).json(SCIM_MANAGED(target, 'Change their access'));
-  if (role === 'org_member') {
+  if (role === 'org_member' && !creating) {
     const leaders = db.prepare("SELECT COUNT(*) AS c FROM organization_members WHERE organization_id = ? AND role IN ('org_owner','org_admin') AND user_id != ?").get(org.id, target.id).c;
     if (leaders === 0) return res.status(409).json({ error: 'This organization would have no owner or admin left. Make someone else an org admin first.', code: 'LAST_ORG_ADMIN' });
   }
 
   let released = emptyRelease();
   db.transaction(() => {
-    db.prepare('UPDATE organization_members SET role = ? WHERE organization_id = ? AND user_id = ?').run(role, org.id, target.id);
-    if (role === 'org_member') released = releaseLost(org.id, target.id);
+    if (creating) {
+      db.prepare('INSERT INTO organization_members (organization_id, user_id, role, invited_by) VALUES (?, ?, ?, ?)').run(org.id, target.id, role, req.user.id);
+    } else {
+      db.prepare('UPDATE organization_members SET role = ? WHERE organization_id = ? AND user_id = ?').run(role, org.id, target.id);
+      // Only a demotion loses anything; someone given their first org role had no reach to lose.
+      if (role === 'org_member') released = releaseLost(org.id, target.id);
+    }
   })();
   if (released.devices_moved) planToScreens(req, [...released.owners, target.id]);
   // An org admin reaches every workspace; one who is not any more leaves the rooms of those they no longer reach.
-  if (role === 'org_member') leaveRooms(org.id, target.id);
+  if (role === 'org_member' && !creating) leaveRooms(org.id, target.id);
   try { require('../ws/dashboardSocket').tellAccessChanged(target.id); } catch (_) { /* best effort */ }
-  logActivity(req.user.id, 'org:member_role_changed', `${org.name}: ${require('../lib/log-privacy').personRef(target.id, target.email)} from ${target.org_role} to ${role}${describeRelease(released)}`, null, getClientIp(req));
+  logActivity(req.user.id, 'org:member_role_changed', `${org.name}: ${require('../lib/log-privacy').personRef(target.id, target.email)} from ${target.org_role || 'no org role'} to ${role}${describeRelease(released)}`, null, getClientIp(req));
   res.json({ user_id: target.id, role, changed: true, released: releaseCounts(released) });
 });
 
@@ -532,7 +577,65 @@ router.delete('/:orgId/members/:userId', requireAuth, loadOrg, (req, res) => {
   logActivity(req.user.id, 'org:member_removed',
     `${org.name}: user ${target.id} (${orgRemoved.maskEmail(target.email)}) (${wsIds.length} workspace${wsIds.length === 1 ? '' : 's'})${describeRelease(released)}${invites ? `; ${invites} pending invite${invites === 1 ? '' : 's'} cancelled` : ''}`,
     null, getClientIp(req));
-  res.json({ success: true, user_id: target.id, left_workspaces: wsIds.length, released: releaseCounts(released), invites_cancelled: invites });
+  res.json({ success: true, user_id: target.id, left_workspaces: wsIds.length, released: releaseCounts(released), invites_cancelled: invites,
+    api_tokens_stopped: released.api_tokens });
+});
+
+/*
+ * fresh7-1: THE ORGANIZATION'S TOKENS.
+ *
+ *   GET    /api/organizations/:orgId/tokens            every API token created in its workspaces
+ *   DELETE /api/organizations/:orgId/tokens/:tokenId   revoke one
+ *
+ * A token is listed only to the person who made it (routes/tokens.js), so when that person left, the
+ * organization had no way to see, revoke or replace what was feeding its screens. Its owner and admins
+ * (and the instance operator) can now read every token of its workspaces and revoke any of them.
+ * Read and revoke only: never the secret or its hash, and no re-pointing or minting for someone else
+ * (a token stays its creator's, and runs with their access).
+ * status: 'revoked'; 'stopped' (its creator no longer reaches its workspace, so lib/tenancy.js refuses
+ * it); or 'active'.
+ */
+function orgTokenRows(orgId) {
+  const { tokenCreatorReaches } = require('../lib/tenancy');
+  const rows = db.prepare(`
+    SELECT t.id, t.prefix, t.name, t.scope, t.auto_publish, t.workspace_id, w.name AS workspace_name, t.created_at, t.last_used_at, t.revoked_at,
+           t.user_id AS creator_id, u.name AS creator_name, u.email AS creator_email
+      FROM api_tokens t JOIN workspaces w ON w.id = t.workspace_id LEFT JOIN users u ON u.id = t.user_id
+     WHERE w.organization_id = ?
+     ORDER BY (t.revoked_at IS NOT NULL), LOWER(w.name), t.created_at DESC`).all(orgId);
+  const wsCache = new Map();
+  const wsOf = (id) => { if (!wsCache.has(id)) wsCache.set(id, db.prepare('SELECT * FROM workspaces WHERE id = ?').get(id)); return wsCache.get(id); };
+  return rows.map((r) => {
+    let status = 'active';
+    if (r.revoked_at) status = 'revoked';
+    else if (!r.creator_email || !tokenCreatorReaches(r.creator_id, wsOf(r.workspace_id))) status = 'stopped';
+    return {
+      id: r.id, prefix: r.prefix, name: r.name, scope: r.scope, auto_publish: !!r.auto_publish,
+      workspace: { id: r.workspace_id, name: r.workspace_name },
+      created_by: r.creator_email ? { id: r.creator_id, name: r.creator_name || null, email: r.creator_email } : null,
+      created_at: r.created_at, last_used_at: r.last_used_at, revoked_at: r.revoked_at, status,
+    };
+  });
+}
+
+router.get('/:orgId/tokens', requireAuth, loadOrg, (req, res) => {
+  if (!mayManageMembers(req, req.org.id)) return res.status(403).json({ error: 'Only the organization\'s owner or an organization admin can see its API tokens.' });
+  res.json({ organization: { id: req.org.id, name: req.org.name }, tokens: orgTokenRows(req.org.id) });
+});
+
+router.delete('/:orgId/tokens/:tokenId', requireAuth, loadOrg, (req, res) => {
+  if (!mayManageMembers(req, req.org.id)) return res.status(403).json({ error: 'Only the organization\'s owner or an organization admin can revoke its API tokens.' });
+  const tok = db.prepare(`SELECT t.id, t.name, t.revoked_at, t.user_id, w.name AS workspace FROM api_tokens t JOIN workspaces w ON w.id = t.workspace_id
+                           WHERE t.id = ? AND w.organization_id = ?`).get(req.params.tokenId, req.org.id);
+  if (!tok) return res.status(404).json({ error: 'Token not found' });
+  db.transaction(() => {
+    if (!tok.revoked_at) db.prepare("UPDATE api_tokens SET revoked_at = strftime('%s','now') WHERE id = ?").run(tok.id);
+    require('../lib/user-deletion').dropTokenSubscriptions(db, [tok.id]);
+  })();
+  if (!tok.revoked_at) {
+    logActivity(req.user.id, 'org:token_revoked', `${req.org.name}: API token "${tok.name}" (${tok.workspace}) made by user ${tok.user_id}`, null, getClientIp(req));
+  }
+  res.json({ success: true, id: tok.id, already_revoked: !!tok.revoked_at });
 });
 
 module.exports = router;

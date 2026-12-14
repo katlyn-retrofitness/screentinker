@@ -116,7 +116,10 @@ Special cases:
   playlist has its own layout ignored there; its items follow the parent item's zone, or the
   parent's main zone.
 - **Video walls** keep their wall layout (**Walls → Layout**). A wall member never takes a playlist
-  layout: the wall is the canvas.
+  layout: the wall is the canvas. It never plays a playlist of its own either: every panel plays the
+  wall's playlist, so the picture cannot tear across a seam. Assigning a playlist (or adding content)
+  to a single panel is refused (`WALL_PANEL`); a panel that had its own playlist before it joined
+  gets it back when it leaves the wall.
 - **Emergency alerts, CAP feeds and automation overrides** play full screen, as before.
 - A schedule that names no layout plays its playlist's own layout (if it has one), else the
   screen's.
@@ -270,6 +273,15 @@ see anything they cannot play:
   items and republishes the campaigns that used it; content that was placed in the deleted layout's
   zones plays full screen as ordinary items).
 
+**One layout and nothing else: every zone, on every player with zones.** When the playlist is a
+single layout item with no schedule, play window or data condition of its own (each zone playing its
+own items or its own playlist), a player that cannot switch layouts does not get the simplified
+version: it gets that layout with every zone's items, exactly a plain layout playlist, which every
+player with zones has always played (`singleLayoutStep` in `server/lib/campaign.js`). Nothing new runs
+on the player. This does not apply when the screen has a layout of its own, on a video wall, in a
+synced group, or to a player without zones; those keep the simplified version. The playlist editor's
+banner and "What will this screen show?" say which one a screen plays.
+
 Video walls and synced groups always play the simplified version (they run one shared clock),
 and so do head office mandates, emergency alerts, CAP feeds and automation overrides, which never
 contain layout items anyway.
@@ -332,7 +344,11 @@ left out. Players that do not declare the capability receive byte-for-byte what 
 (no `campaign` field at all), and a capable player gets no `campaign` field for an ordinary
 playlist. Play events: `play_start` may carry `layout_id` and `zone_id`; a new `layout_start`
 event (`layout_id`) records the layout itself — the server only attributes a play to a layout of the
-screen's own workspace (or a template).
+screen's own workspace (or a template). `layout_end` (`layout_id`) closes that layout's open row with
+its duration. The web player ends every play of a step (the layout row, each zone item, a full-screen
+item) when the step leaves the screen and when the campaign ends, so a campaign's rows have durations
+in Reports at once; a player that sends no `layout_end` leaves the layout row to the stranded-play
+sweep, as before.
 
 **API**
 

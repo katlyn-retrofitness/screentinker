@@ -3,6 +3,9 @@ import { showToast } from '../components/toast.js';
 import { esc, canWrite, readOnlyNote } from '../utils.js';
 import { t, tn } from '../i18n.js';
 import { mountSettings as mountVerification } from '../components/screen-verify.js';
+import { confirmDialog } from '../components/library/dialog.js';
+import { dismissable } from '../components/transient-overlay.js';
+import { fetchEmergency, openRaiseEmergencyDialog, endAllEmergency, liveSummary, liveCountText } from '../components/emergency-now.js';
 
 /*
  * Alerts — where a workspace hears that a screen went offline and came back (server:
@@ -52,6 +55,33 @@ function card(c) {
     </div></div>`;
 }
 
+/*
+ * QA pass 3 (journey-f2): the manual emergency alert sits at the top of Alerts, where people look
+ * for it; the offline alerts below are a different thing and the card says so.
+ */
+async function mountEmergencyCard(host) {
+  if (!host) return;
+  const st = await fetchEmergency();
+  if (!host.isConnected) return;
+  const live = st && Array.isArray(st.live) ? st.live : [];
+  const admin = !!(st && st.can_raise) && canWrite('admin');
+  host.innerHTML = `<div class="corp-card" style="margin-bottom:16px;padding:16px;border-left:4px solid #b91c1c">
+    <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:flex-start">
+      <div style="min-width:0;flex:1">
+        <strong>${esc(t('emergency_now.card_title'))}</strong>
+        <div class="corp-help" style="font-size:13px;margin-top:4px">${esc(t('emergency_now.card_desc'))}</div>
+        <div style="font-size:13px;margin-top:8px;${live.length ? 'color:#b91c1c;font-weight:600' : 'color:var(--text-secondary)'}" data-em-state>${esc(live.length ? [liveCountText(st), liveSummary(live)].filter(Boolean).join(': ') : t('emergency_now.none_live'))}</div>
+        ${admin ? '' : `<div class="corp-help" style="font-size:12px;margin-top:4px">${esc(t('emergency_now.admin_only'))}</div>`}
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        ${admin && live.length ? `<button type="button" class="btn btn-secondary btn-sm" data-em-end>${esc(t('emergency_now.end'))}</button>` : ''}
+        ${admin ? `<button type="button" class="btn btn-danger btn-sm" data-em-raise>${esc(t('emergency_now.button'))}</button>` : ''}
+      </div>
+    </div></div>`;
+  host.querySelector('[data-em-raise]')?.addEventListener('click', async () => { if (await openRaiseEmergencyDialog()) mountEmergencyCard(host); });
+  host.querySelector('[data-em-end]')?.addEventListener('click', async () => { if (await endAllEmergency()) mountEmergencyCard(host); });
+}
+
 export async function render(app) {
   app.innerHTML = `<div class="page-header"><div><h1>${esc(t('nav.alerts'))}</h1><div class="subtitle">${esc(t('alerts.intro'))}</div></div></div><div id="alBody"></div>`;
   const body = document.getElementById('alBody');
@@ -59,17 +89,19 @@ export async function render(app) {
     const [chs, devs, grps] = await Promise.all([api.get('/alert-channels'), api.get('/devices'), api.get('/groups')]);
     cache = { channels: Array.isArray(chs) ? chs : [], devices: Array.isArray(devs) ? devs : (devs.devices || []), groups: Array.isArray(grps) ? grps : (grps.groups || []) };
   } catch (e) { body.innerHTML = `<p class="corp-notice corp-notice-danger">${esc((e && e.message) || t('common.error'))}</p>`; return; }
-  body.innerHTML = `<div id="svSettings"></div>${canWrite('admin') ? `<div class="corp-toolbar"><button class="btn btn-primary" id="alNew">${esc(t('alerts.new'))}</button></div>` : readOnlyNote('admin')}
+  // security-ok(dom-html-sink): every server value goes through esc() in card(); the rest is t() through esc() and static markup
+  body.innerHTML = `<div id="emergencyNowCard"></div><div id="svSettings"></div>${canWrite('admin') ? `<div class="corp-toolbar"><button class="btn btn-primary" id="alNew">${esc(t('alerts.new'))}</button></div>` : readOnlyNote('admin')}
     ${cache.channels.length ? cache.channels.map(card).join('') : `<div class="corp-empty">${esc(t('alerts.empty'))}</div>`}
     <p class="corp-help" style="font-size:12px;margin-top:16px">${esc(t('alerts.owner_note'))}</p>`;
   document.getElementById('alNew')?.addEventListener('click', () => openForm(app, null));
+  mountEmergencyCard(document.getElementById('emergencyNowCard'));
   // Screen verification settings and incident history sit above the channels they alert through.
   mountVerification(document.getElementById('svSettings'));
   body.querySelectorAll('.corp-card[data-id]').forEach((el) => {
     const c = cache.channels.find((x) => x.id === el.dataset.id);
     el.querySelector('[data-act="edit"]').addEventListener('click', () => openForm(app, c));
     el.querySelector('[data-act="del"]').addEventListener('click', async () => {
-      if (!confirm(t('alerts.confirm_delete', { name: c.name }))) return;
+      if (!(await confirmDialog({ message: t('alerts.confirm_delete', { name: c.name }), danger: true }))) return;
       try { await api.delete(`/alert-channels/${c.id}`); showToast(t('alerts.deleted'), 'success'); render(app); }
       catch (e) { showToast((e && e.message) || t('common.error'), 'error'); }
     });
@@ -113,6 +145,7 @@ function openForm(app, ch) {
   document.body.appendChild(overlay);
   const $ = (id) => overlay.querySelector('#' + id);
   const close = () => overlay.remove();
+  dismissable(overlay, close);
 
   function paintKind() {
     const k = $('alKind').value;

@@ -5,6 +5,7 @@ import { showToast } from '../components/toast.js';
 import { mountResourceLibrary } from '../components/library/resource-library.js';
 import { enhanceFolderSelect } from '../components/folder-select.js';
 import { t, tn } from '../i18n.js';
+import { confirmDialog, promptDialog, openDialog } from '../components/library/dialog.js';
 import { renderApprovalBar } from '../components/approval-actions.js';
 import { mountHostedPicker } from '../components/ai-hosted-picker.js';
 import { confirmAccessibility } from '../components/accessibility.js';
@@ -109,6 +110,8 @@ const state = {
   // shows and the handles sit on); a `sel` that does not contain `ei` is stale and means [ei].
   sel: [],
   snap: true,
+  // #1093: the extra screen shape whose layout the canvas is editing, or null for the main layout.
+  shape: null,
 };
 
 /* The renderer's cap (lib/slide-render.js MAX_ELEMENTS): a paste past it would be cut on save. */
@@ -128,9 +131,62 @@ const slide = () => state.deck && state.deck.doc.slides[state.si];
 /* The document stores template.elements; this is just a shorthand so the code below reads. */
 function elementsOf(s) { return (s.template && Array.isArray(s.template.elements)) ? s.template.elements : []; }
 
+/*
+ * #1093: a layout per screen shape. The deck keeps ONE set of content; each extra shape keeps only
+ * where elements sit, in doc.shapes[aspect].slides[slide id].elements[slot] (server/lib/slide-deck.js).
+ * state.shape is the extra shape being edited (null = the main layout). Every box READ goes
+ * through boxOf (the override merged over the main box) and every box WRITE through editBox (which
+ * makes the override on first use), so in an extra shape a drag or a resize changes only that
+ * shape, and words, pictures and settings stay shared. The overrides live in the document, so
+ * undo, save and publish need nothing new.
+ */
+const MAX_EXTRA_SHAPES = 4;
+function shapesOf() {
+  const d = state.deck && state.deck.doc;
+  return d && d.shapes && typeof d.shapes === 'object' && !Array.isArray(d.shapes) ? d.shapes : {};
+}
+function activeShape() { return state.shape && shapesOf()[state.shape] ? state.shape : null; }
+function slideOfEl(e) {
+  const slides = (state.deck && state.deck.doc && state.deck.doc.slides) || [];
+  const cur = slide();
+  if (cur && elementsOf(cur).includes(e)) return cur;
+  return slides.find((sl) => elementsOf(sl).includes(e)) || null;
+}
+function shapeOverride(e, create) {
+  const a = activeShape();
+  if (!a || !e || !e.slot || !e.box) return null;
+  const sh = shapesOf()[a];
+  const sl = slideOfEl(e);
+  if (!sl) return null;
+  if (!sh.slides || typeof sh.slides !== 'object') { if (!create) return null; sh.slides = {}; }
+  let rec = sh.slides[sl.id];
+  if (!rec || typeof rec !== 'object') { if (!create) return null; rec = sh.slides[sl.id] = { elements: {} }; }
+  if (!rec.elements || typeof rec.elements !== 'object') rec.elements = {};
+  let o = rec.elements[e.slot];
+  if (!o && create) {
+    o = rec.elements[e.slot] = { x: e.box.x, y: e.box.y, w: e.box.w, ...(e.box.h != null ? { h: e.box.h } : {}) };
+  }
+  return o || null;
+}
+function boxOf(e) {
+  const o = shapeOverride(e, false);
+  if (!o) return e.box;
+  const b = { ...e.box };
+  for (const k of ['x', 'y', 'w', 'h']) if (typeof o[k] === 'number') b[k] = o[k];
+  return b;
+}
+function editBox(e) { return shapeOverride(e, true) || e.box; }
+function resetShapeBox(e) {
+  const a = activeShape();
+  const sl = slideOfEl(e);
+  const rec = a && sl && shapesOf()[a].slides && shapesOf()[a].slides[sl.id];
+  if (rec && rec.elements) delete rec.elements[e.slot];
+}
+
 /* A field's value as the editor knows it (last sync), formatted for text, or undefined when the tag
  * does not resolve: unknown source or key, a source not synced yet, an empty cell. */
-const DS_TAG_RE = /\{\{ds:([a-zA-Z0-9_-]+)\.([a-zA-Z0-9_]+)\}\}/g;
+// QA pass 9: `{{ds:slug.key|text}}` shows `text` while the field is empty (server lib/slide-render.js).
+const DS_TAG_RE = /\{\{ds:([a-zA-Z0-9_-]+)\.([a-zA-Z0-9_]+)(?:\|([^{}\r\n]{0,100}))?\}\}/g;
 function dsTextValue(slug, key) {
   const formatVal = (val) => {
     if (typeof val === 'object') {
@@ -153,9 +209,9 @@ function dsTextValue(slug, key) {
 /* The text as a screen will show it: a tag that does not resolve shows nothing (the renderer's rule). */
 function resolveInterpolatedText(str) {
   if (typeof str !== 'string' || !str.includes('{{ds:')) return str;
-  return str.replace(DS_TAG_RE, (match, slug, key) => {
+  return str.replace(DS_TAG_RE, (match, slug, key, fb) => {
     const v = dsTextValue(slug, key);
-    return v === undefined ? '' : v;
+    return v === undefined || v === '' ? (fb || '').trim() : v;
   });
 }
 
@@ -174,6 +230,7 @@ function paintBoundText(d, str) {
     if (m.index > last) parts.push(document.createTextNode(str.slice(last, m.index)));
     const v = dsTextValue(m[1], m[2]);
     if (v !== undefined && v !== '') parts.push(document.createTextNode(v));
+    else if (m[3] && m[3].trim()) parts.push(document.createTextNode(m[3].trim()));
     else {
       const ph = document.createElement('span');
       ph.className = 'sl-unbound';
@@ -844,7 +901,7 @@ function drawDeckRows(container, box, list, h) {
     const msg = d && d.playlist_id
       ? t('slides.editor.delete_published_confirm', { name: d.name })
       : t('slides.editor.delete_confirm', { name: d && d.name });
-    if (!confirm(msg)) return;                        // eslint-disable-line no-alert
+    if (!(await confirmDialog({ message: msg, danger: true }))) return;
     try {
       await api.delete(`/slide-decks/${b.dataset.del}`);
       state.decks = state.decks.filter((x) => x.id !== b.dataset.del);
@@ -857,7 +914,7 @@ async function openDeck(container, id) {
   try {
     state.deck = await api.get(`/slide-decks/${id}`);
     try { DATA_SOURCES_LIST = await api.getDataSources(); } catch (_) { DATA_SOURCES_LIST = []; }
-    state.si = 0; state.ei = 0; state.sel = []; state.dirty = false;
+    state.si = 0; state.ei = 0; state.sel = []; state.dirty = false; state.shape = null;
     /*
      * Two elements sharing a slot share their words, so editing one rewrote the other. Decks
      * from before pasted copies were given their own slot are repaired here, additively — the
@@ -887,7 +944,7 @@ function renderEditor(container) {
       <div>
         <div style="display:flex;align-items:center;gap:6px">
           <input type="text" id="deckNameHeaderInput" class="input" style="font-size:22px;font-weight:700;padding:2px 8px;border:1px solid transparent;background:transparent;color:var(--text-primary);border-radius:6px;max-width:380px" value="${esc(d.name)}" title="${esc(t('slides.deck_name_label'))}">
-          <span style="font-size:14px;color:var(--text-muted);cursor:pointer" onclick="const i=document.getElementById('deckNameHeaderInput');i.focus();i.select()">✏️</span>
+          <span id="deckNameEditIcon" style="font-size:14px;color:var(--text-muted);cursor:pointer">✏️</span>
         </div>
         <div class="subtitle" id="deckStatus"></div>
       </div>
@@ -918,8 +975,14 @@ function renderEditor(container) {
       they were restyling one heading. Above the editor it reads as what it is — an action on the
       slide you are about to work on.
     -->
-    <div class="settings-section" style="padding:10px 12px;margin-bottom:12px">
-      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+    <div class="settings-section" style="padding:10px 12px;margin-bottom:12px" id="aiBar">
+      <!-- QA pass 3 (journey-f11): with no AI set up, say so here instead of letting someone type a
+           prompt and press Generate to find out. -->
+      <div id="aiOffNote" hidden style="gap:8px;align-items:center;flex-wrap:wrap;font-size:13px;color:var(--text-secondary)">
+        <span>${esc(t('slides.ai.not_set_up'))}</span>
+        <button type="button" class="btn btn-secondary btn-sm" id="aiSetupBtn">${esc(t('ai_settings.set_up_in_settings'))}</button>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap" id="aiBarControls">
         <input id="aiPrompt" class="input" style="flex:1;min-width:220px;margin:0"
                placeholder="${esc(t('slides.ai.placeholder'))}" maxlength="500">
         <button class="btn btn-secondary btn-sm" id="aiGenBtn">${esc(t('slides.ai.generate'))}</button>
@@ -940,7 +1003,7 @@ function renderEditor(container) {
            provider configured; then "Generate background" follows whichever path is picked here. -->
       <div id="aiHostedRow" style="display:none;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px"></div>
     </div>
-    <div style="display:grid;grid-template-columns:42px minmax(0,1fr) 290px;gap:12px;align-items:start">
+    <div class="sd-editor-grid" style="display:grid;grid-template-columns:42px minmax(0,1fr) 290px;gap:12px;align-items:start">
       <div class="settings-section" id="tools" style="padding:7px;display:flex;flex-direction:column;gap:5px"></div>
       <div class="settings-section" style="padding:12px">
         <!-- aspect-ratio here is only the pre-load default: it is re-set from the deck on every
@@ -995,6 +1058,8 @@ function renderEditor(container) {
         </div>
         <!-- 3.0: arrange, align and undo for the canvas selection (PowerPoint's Arrange group). -->
         <div id="arrangeBar" class="sl-arrange" role="toolbar" aria-label="${esc(t('slides.edit.toolbar'))}">${arrangeBarHtml()}</div>
+        <!-- #1093: a layout per screen shape, sharing the deck's content. Painted by paintShapeBar. -->
+        <div id="shapeBar" role="group" aria-label="${esc(t('slides.shapes.layout_for'))}" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:6px 0;font-size:12px;color:var(--text-muted)"></div>
         <div id="stage" aria-label="${esc(t('slides.edit.canvas'))}" style="position:relative;aspect-ratio:16/9;border-radius:4px;overflow:hidden;container-type:size"></div>
 
       </div>
@@ -1010,6 +1075,9 @@ function renderEditor(container) {
       </div>
     </div>`;
 
+  container.querySelector('#deckNameEditIcon').addEventListener('click', () => {
+    const i = document.getElementById('deckNameHeaderInput'); i.focus(); i.select();
+  });
   container.querySelector('#deckNameHeaderInput').addEventListener('input', (e) => {
     state.deck.name = e.target.value.trim() || t('slides.editor.untitled_deck');
     state.dirty = true;
@@ -1017,7 +1085,7 @@ function renderEditor(container) {
   });
 
   container.querySelector('#backBtn').addEventListener('click', async () => {
-    if (state.dirty && !confirm(t('slides.editor.leave_confirm'))) return; // eslint-disable-line no-alert
+    if (state.dirty && !(await confirmDialog({ message: t('slides.editor.leave_confirm'), danger: true }))) return;
     state.deck = null;
     // Opened from a #/slides?deck= link: drop the parameter, or render would reopen the same deck.
     if (window.location.hash.startsWith('#/slides?')) history.replaceState(null, '', '#/slides');
@@ -1039,13 +1107,13 @@ function renderEditor(container) {
    * so the player offers its unmute affordance and a click there starts the sound. An iframe in
    * this editor would inherit the same restriction with nowhere obvious to click.
    */
-  container.querySelector('#previewBtn').addEventListener('click', () => {
+  container.querySelector('#previewBtn').addEventListener('click', async () => {
     const d = state.deck;
     if (!d || !d.playlist_id) {
       showToast(t('slides.editor.preview_unpublished'), 'error');
       return;
     }
-    if (state.dirty && !confirm(t('slides.editor.preview_dirty_confirm'))) return; // eslint-disable-line no-alert
+    if (state.dirty && !(await confirmDialog({ message: t('slides.editor.preview_dirty_confirm') }))) return;
     window.open(`/player?preview=1&playlist=${encodeURIComponent(d.playlist_id)}`, '_blank', 'noopener');
   });
   container.querySelector('#pubBtn').addEventListener('click', () => publish(container));
@@ -1064,10 +1132,12 @@ function renderEditor(container) {
     if (b && !b.disabled) runAction(container, b.dataset.act);
   });
   bindEditorKeys();
+  bindShapeBar(container);
   container.querySelector('#aspectSel').addEventListener('change', (e) => {
     // Custom starts from the shape the deck already has, so switching to it changes nothing yet.
     state.deck.doc.aspect = e.target.value === 'custom' ? deckAspect() : e.target.value;
     state.customAspect = e.target.value === 'custom';
+    dropShapeMatchingMain();
     // A grid laid out for the old shape would stretch over the new one: start it again for this one.
     if (ledGrid()) state.deck.doc.led_grid = suggestedLedGrid();
     touch(container);
@@ -1080,6 +1150,7 @@ function renderEditor(container) {
     if (!CUSTOM_ASPECT_RE.test(a)) return;   // half-typed or out of range: wait for a real value
     state.deck.doc.aspect = a;
     state.customAspect = true;
+    dropShapeMatchingMain();
     if (ledGrid()) state.deck.doc.led_grid = suggestedLedGrid();
     touch(container);
     paintAll(container);
@@ -1110,6 +1181,7 @@ function renderEditor(container) {
     state.deck.doc.led_grid = { cols: scr.cols, rows: scr.rows };
     const { aspect, exact } = aspectForGrid(scr.cols, scr.rows);
     state.deck.doc.aspect = aspect;
+    dropShapeMatchingMain();
     state.customAspect = isCustomAspect();
     if (!exact) showToast(t('slides.edit.led_approx', { size: `${scr.cols}×${scr.rows}`, aspect }), 'info');
     touch(container);
@@ -1141,6 +1213,15 @@ function renderEditor(container) {
     window.open('#/settings?section=ai', '_blank', 'noopener');
   });
   import('../components/private-ai.js').then((m) => m.decoratePrivateBadges(container)).catch(() => {});
+  container.querySelector('#aiSetupBtn')?.addEventListener('click', () => window.open('#/settings?section=ai', '_blank', 'noopener'));
+  // Neither a text model (Generate) nor any image path (Generate background, layers): AI is off here.
+  Promise.all([api.aiGetSettings().catch(() => null), api.aiCapabilities().catch(() => null)]).then(([st, caps]) => {
+    if (!st || !caps || !container.isConnected) return;   // unknown: keep the bar as it always was
+    const off = !st.configured && !caps.image_own && !caps.image_hosted;
+    const note = container.querySelector('#aiOffNote'), controls = container.querySelector('#aiBarControls');
+    if (note) { note.hidden = !off; note.style.display = off ? 'flex' : 'none'; }
+    if (controls) controls.style.display = off ? 'none' : 'flex';
+  });
   container.querySelectorAll('.tabBtn').forEach((b) => b.addEventListener('click', () => {
     state.tab = b.dataset.tab; paintTabs(container); renderProps(container);
   }));
@@ -1230,9 +1311,114 @@ function paintTabs(container) {
   });
 }
 
+/*
+ * #1093: "Layout for: 16:9 (main) | 9:16 | + Add shape | Remove". Built with DOM calls and
+ * textContent (the aspects are whitelisted anyway). Events are delegated once, in bindShapeBar.
+ */
+function paintShapeBar(container) {
+  const bar = container.querySelector('#shapeBar');
+  if (!bar || !state.deck) return;
+  if (state.shape && !shapesOf()[state.shape]) state.shape = null;
+  const cur = activeShape();
+  const main = deckAspect();
+  bar.textContent = '';
+  const label = document.createElement('span');
+  label.textContent = t('slides.shapes.layout_for');
+  bar.appendChild(label);
+  const chip = (aspect, text) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = `btn btn-sm ${(aspect || null) === cur ? 'btn-primary' : 'btn-secondary'}`;
+    b.dataset.shape = aspect || '';
+    b.textContent = text;
+    b.setAttribute('aria-pressed', (aspect || null) === cur ? 'true' : 'false');
+    bar.appendChild(b);
+  };
+  chip('', t('slides.shapes.main', { ratio: main }));
+  const extras = Object.keys(shapesOf());
+  for (const a of extras) chip(a, a);
+  if (extras.length < MAX_EXTRA_SHAPES) {
+    const add = document.createElement('select');
+    add.className = 'input';
+    add.id = 'shapeAdd';
+    add.style.cssText = 'margin:0;padding:3px 6px;font-size:12px;width:auto';
+    add.setAttribute('aria-label', t('slides.shapes.add'));
+    const first = document.createElement('option');
+    first.value = ''; first.textContent = t('slides.shapes.add');
+    add.appendChild(first);
+    for (const [v, lbl] of ASPECT_CHOICES) {
+      if (v === main || extras.includes(v)) continue;
+      const o = document.createElement('option');
+      o.value = v; o.textContent = t(lbl, { ratio: v });
+      add.appendChild(o);
+    }
+    bar.appendChild(add);
+  }
+  if (cur) {
+    const rm = document.createElement('button');
+    rm.type = 'button';
+    rm.className = 'btn btn-secondary btn-sm';
+    rm.id = 'shapeRemove';
+    rm.textContent = t('slides.shapes.remove', { ratio: cur });
+    bar.appendChild(rm);
+    const hint = document.createElement('span');
+    hint.textContent = t('slides.shapes.hint');
+    bar.appendChild(hint);
+  }
+}
+
+/* An extra layout in the deck's new main shape would be the main layout twice: drop it (the server would). */
+function dropShapeMatchingMain() {
+  const sh = state.deck && state.deck.doc && state.deck.doc.shapes;
+  if (!sh || !sh[deckAspect()]) return;
+  delete sh[deckAspect()];
+  if (!Object.keys(sh).length) delete state.deck.doc.shapes;
+  if (state.shape === deckAspect()) state.shape = null;
+}
+
+function bindShapeBar(container) {
+  const bar = container.querySelector('#shapeBar');
+  if (!bar) return;
+  bar.addEventListener('click', async (ev) => {
+    const chipEl = ev.target.closest('[data-shape]');
+    if (chipEl) { state.shape = chipEl.dataset.shape || null; paintAll(container); return; }
+    if (ev.target.closest('#shapeRemove')) {
+      const a = activeShape();
+      if (!a || !(await confirmDialog({ message: t('slides.shapes.remove_confirm', { ratio: a }), danger: true }))) return;
+      if (!state.deck || !state.deck.doc.shapes) return;
+      delete state.deck.doc.shapes[a];
+      if (!Object.keys(state.deck.doc.shapes).length) delete state.deck.doc.shapes;
+      state.shape = null;
+      touch(container);
+    }
+  });
+  bar.addEventListener('change', (ev) => {
+    if (ev.target.id !== 'shapeAdd' || !ev.target.value) return;
+    const a = ev.target.value;
+    const doc = state.deck.doc;
+    if (!doc.shapes || typeof doc.shapes !== 'object') doc.shapes = {};
+    if (Object.keys(doc.shapes).length >= MAX_EXTRA_SHAPES || a === deckAspect()) return;
+    if (!doc.shapes[a]) doc.shapes[a] = { slides: {} };
+    state.shape = a;
+    touch(container);
+  });
+}
+
 function paintAll(container) {
+  paintShapeBar(container);
   renderStage(container); renderStrip(container); renderLayers(container);
-  renderProps(container); renderStatus(container);
+  renderProps(container); renderStatus(container); renderHeaderName(container);
+}
+
+/*
+ * The header's deck name, drawn once by renderEditor, follows state.deck.name whenever the deck is
+ * replaced (QA verify6-5: "Reload their version" left the discarded name in the field). Left alone
+ * when it already says that name, so a trailing space someone is typing is not taken away.
+ */
+function renderHeaderName(container) {
+  const input = container.querySelector('#deckNameHeaderInput');
+  if (!input || !state.deck) return;
+  if ((input.value.trim() || t('slides.editor.untitled_deck')) !== state.deck.name) input.value = state.deck.name || '';
 }
 
 /*
@@ -1280,8 +1466,9 @@ function touchValue(container) {
  */
 function styleFor(e) {
   const s = e.style || {};
-  const out = [`left:${e.box.x}%`, `top:${e.box.y}%`, `width:${e.box.w}%`];
-  if (e.box.h != null) out.push(`height:${e.box.h}%`);
+  const bx = boxOf(e);
+  const out = [`left:${bx.x}%`, `top:${bx.y}%`, `width:${bx.w}%`];
+  if (bx.h != null) out.push(`height:${bx.h}%`);
   if (s.opacity != null && s.opacity !== 1) out.push(`opacity:${s.opacity}`);
   if (s.radius_cqw) out.push(`border-radius:${s.radius_cqw}cqw`);
   if (e.kind === 'box') out.push(...fillCss(s));
@@ -1500,8 +1687,9 @@ function renderStage(container) {
   if (customWrap) {
     customWrap.style.display = custom ? 'inline-flex' : 'none';
     const wEl = container.querySelector('#aspectW'); const hEl = container.querySelector('#aspectH');
-    if (wEl && document.activeElement !== wEl) wEl.value = String(aw);
-    if (hEl && document.activeElement !== hEl) hEl.value = String(ah);
+    const [mw, mh] = deckAspect().split(':').map(Number);
+    if (wEl && document.activeElement !== wEl) wEl.value = String(mw);
+    if (hEl && document.activeElement !== hEl) hEl.value = String(mh);
   }
   const grid = ledGrid();
   const gridOn = container.querySelector('#ledGridOn');
@@ -1720,12 +1908,13 @@ function drawnRects(container) {
   const stage = container.querySelector('#stage');
   const r = stage ? stage.getBoundingClientRect() : { width: 0, height: 0 };
   return elementsOf(slide()).map((e, i) => {
-    let h = e.box.h;
+    const bx = boxOf(e);
+    let h = bx.h;
     if (h == null) {
       const n = stageNode(container, i);
       h = n && r.height ? (n.getBoundingClientRect().height / r.height) * 100 : 5;
     }
-    return { x: Number(e.box.x) || 0, y: Number(e.box.y) || 0, w: Number(e.box.w) || 0, h };
+    return { x: Number(bx.x) || 0, y: Number(bx.y) || 0, w: Number(bx.w) || 0, h };
   });
 }
 
@@ -1780,7 +1969,7 @@ function paintOverlay(container, guides = [], marquee = null) {
       const e = elementsOf(slide())[sel[0]];
       const r = rects[sel[0]];
       // An auto-height text box only has a width to change: its height is whatever its words need.
-      const dirs = e.box.h == null ? ['w', 'e'] : HANDLE_DIRS;
+      const dirs = boxOf(e).h == null ? ['w', 'e'] : HANDLE_DIRS;
       html += dirs.map((d) => {
         const x = d.includes('w') ? r.x : d.includes('e') ? r.x + r.w : r.x + r.w / 2;
         const y = d.includes('n') ? r.y : d.includes('s') ? r.y + r.h : r.y + r.h / 2;
@@ -1817,7 +2006,7 @@ function syncBoxInputs(container) {
   const e = elementsOf(slide())[state.ei];
   if (!e) return;
   for (const [id, key, dec] of [['pX', 'x', 0], ['pY', 'y', 0], ['pW', 'w', 0], ['pH', 'h', 1]]) {
-    const v = e.box[key];
+    const v = boxOf(e)[key];
     if (v == null) continue;
     const r = container.querySelector(`#${id}`); const n = container.querySelector(`#${id}n`);
     if (r) r.value = v;
@@ -1907,7 +2096,7 @@ function startMove(ev, container) {
   const sel = selection();
   const r = container.querySelector('#stage').getBoundingClientRect();
   const rects = drawnRects(container);
-  const starts = sel.map((i) => ({ i, e: els[i], x: Number(els[i].box.x) || 0, y: Number(els[i].box.y) || 0 }));
+  const starts = sel.map((i) => ({ i, e: els[i], x: Number(boxOf(els[i]).x) || 0, y: Number(boxOf(els[i]).y) || 0 }));
   const group = boundsOf(sel.map((i) => rects[i]));
   const others = rects.filter((_, k) => !sel.includes(k));
   let moved = false;
@@ -1922,10 +2111,11 @@ function startMove(ev, container) {
       dx = sn.x - group.x; dy = sn.y - group.y; guides = sn.guides;
     }
     for (const st of starts) {
-      st.e.box.x = clampPos(st.x + dx);
-      st.e.box.y = clampPos(st.y + dy);
+      const b = editBox(st.e);
+      b.x = clampPos(st.x + dx);
+      b.y = clampPos(st.y + dy);
       const n = stageNode(container, st.i);
-      if (n) { n.style.left = `${st.e.box.x}%`; n.style.top = `${st.e.box.y}%`; }
+      if (n) { n.style.left = `${b.x}%`; n.style.top = `${b.y}%`; }
     }
     paintOverlay(container, guides);
     syncBoxInputs(container);
@@ -1942,7 +2132,7 @@ function startResize(ev, dir, container) {
   const r = container.querySelector('#stage').getBoundingClientRect();
   const rects = drawnRects(container);
   const start = rects[i];
-  const autoH = e.box.h == null;
+  const autoH = boxOf(e).h == null;
   const others = rects.filter((_, k) => k !== i);
   const minH = e.kind === 'rule' ? 0.1 : 0.5;
   let changed = false;
@@ -1960,16 +2150,17 @@ function startResize(ev, dir, container) {
       const sn = snapRect(r, nb, others, 'resize', dir);
       guides = sn.guides; nb = sn;
     }
-    e.box.x = clampPos(nb.x);
-    e.box.w = round2(Math.max(1, Math.min(200, nb.w)));
+    const b = editBox(e);
+    b.x = clampPos(nb.x);
+    b.w = round2(Math.max(1, Math.min(200, nb.w)));
     if (!autoH) {
-      e.box.y = clampPos(nb.y);
-      e.box.h = round2(Math.max(minH, Math.min(200, nb.h)));
+      b.y = clampPos(nb.y);
+      b.h = round2(Math.max(minH, Math.min(200, nb.h)));
     }
     const n = stageNode(container, i);
     if (n) {
-      n.style.left = `${e.box.x}%`; n.style.width = `${e.box.w}%`;
-      if (!autoH) { n.style.top = `${e.box.y}%`; n.style.height = `${e.box.h}%`; }
+      n.style.left = `${b.x}%`; n.style.width = `${b.w}%`;
+      if (!autoH) { n.style.top = `${b.y}%`; n.style.height = `${b.h}%`; }
     }
     paintOverlay(container, guides);
     syncBoxInputs(container);
@@ -2096,7 +2287,7 @@ function applyAlign(container, how) {
   const out = how === 'dist-h' ? distributeRects(mine, 'x')
     : how === 'dist-v' ? distributeRects(mine, 'y')
       : alignRects(mine, how);
-  sel.forEach((i, k) => { els[i].box.x = clampPos(out[k].x); els[i].box.y = clampPos(out[k].y); });
+  sel.forEach((i, k) => { const b = editBox(els[i]); b.x = clampPos(out[k].x); b.y = clampPos(out[k].y); });
   touch(container);
 }
 
@@ -2105,8 +2296,9 @@ function nudge(container, dx, dy) {
   const sel = selection();
   if (!sel.length) return;
   for (const i of sel) {
-    els[i].box.x = clampPos((Number(els[i].box.x) || 0) + dx);
-    els[i].box.y = clampPos((Number(els[i].box.y) || 0) + dy);
+    const b = editBox(els[i]);
+    b.x = clampPos((Number(b.x) || 0) + dx);
+    b.y = clampPos((Number(b.y) || 0) + dy);
   }
   // Holding an arrow key down is one move, so it is one undo step.
   touch(container, 'nudge');
@@ -2489,12 +2681,12 @@ function renderStrip(container) {
       state.si = +b.dataset.slide; state.ei = 0; state.sel = []; paintAll(container);
     });
     b.addEventListener('contextmenu', (ev) => onStripContextMenu(ev, container, +b.dataset.slide));
-    b.addEventListener('dblclick', (ev) => {
+    b.addEventListener('dblclick', async (ev) => {
       ev.stopPropagation();
       const idx = +b.dataset.slide;
       const targetSlide = state.deck.doc.slides[idx];
       if (!targetSlide) return;
-      const newName = prompt(t('slides.prompt_rename_slide'), targetSlide.name);
+      const newName = await promptDialog({ label: t('slides.prompt_rename_slide'), value: targetSlide.name });
       if (newName !== null && newName.trim()) {
         targetSlide.name = newName.trim();
         touch(container);
@@ -2519,7 +2711,7 @@ function duplicateSlideAt(container, idx) {
   const slides = state.deck.doc.slides;
   if (!slides[idx]) return;
   if (slides.length >= MAX_DECK_SLIDES) { showToast(t('slides.slide.too_many', { max: MAX_DECK_SLIDES }), 'error'); return; }
-  const at = duplicateSlide(slides, idx, t('slides.slide.copy_name', { name: slides[idx].name }));
+  const at = duplicateSlide(slides, idx, t('slides.slide.copy_name', { name: slides[idx].name }), state.deck.doc.shapes);
   // The copy lands selected and settled, like a newly added slide.
   state.si = at; state.ei = 0; state.sel = []; touch(container);
 }
@@ -2666,6 +2858,15 @@ function renderProps(container) {
                <input type="number" class="sl-num" id="sVoVoln" min="0" max="1" step="0.05" value="${voVol.toFixed(2)}"></div></div>
              <p class="sl-note">${esc(t('slides.slide.vo_note'))}</p>` : ''}
          </div>`
+      // Interactive slides (server lib/slide-tap.js): the slide waits while someone uses it.
+      + `<div class="sl-group"><p class="sl-legend">${esc(t('slides.interactive.title'))}</p>
+           <label style="display:flex;align-items:center;gap:6px;font-size:12px;margin-bottom:7px;cursor:pointer">
+             <input type="checkbox" id="sInteractive" style="margin:0"${s.template.interactive ? ' checked' : ''}> ${esc(t('slides.interactive.wait'))}</label>
+           ${s.template.interactive ? `<div class="sl-row"><label for="sIdle">${esc(t('slides.interactive.idle'))}</label>
+             <input type="number" class="input sl-num" id="sIdle" min="15" max="3600" step="5" value="${Number(s.template.interactive.idle_sec) || 30}"></div>` : ''}
+           <p class="sl-note">${esc(t('slides.interactive.note'))}</p>
+           <p class="sl-note">${esc(t('slides.interactive.remote_note'))}</p>
+         </div>`
       + `<div class="sl-group"><p class="sl-legend">${esc(t('slides.slide.background'))}</p>
            <label style="display:flex;align-items:center;gap:6px;font-size:12px;margin-bottom:7px;cursor:pointer">
              <input type="checkbox" id="sBgClear" style="margin:0"${slideIsTransparent(s) ? ' checked' : ''}> ${esc(t('slides.slide.transparent'))}</label>
@@ -2699,6 +2900,16 @@ function renderProps(container) {
     host.querySelector('#sBg').oninput = (e) => { s.template.background = e.target.value; touchValue(container); };
     // Rebuilds the panel: the colour row hides and the hint shows. The colour itself is kept, so
     // unticking brings back the one the slide had.
+    host.querySelector('#sInteractive').onchange = (e) => {
+      if (e.target.checked) s.template.interactive = { idle_sec: 30 }; else delete s.template.interactive;
+      state.dirty = true; paintAll(container);
+    };
+    const idleIn = host.querySelector('#sIdle');
+    // Commits on change, never on input: a half-typed number must not be saved (the editor's rule).
+    if (idleIn) idleIn.onchange = (e) => {
+      const n = Math.round(Number(e.target.value));
+      if (Number.isFinite(n)) { s.template.interactive = { idle_sec: Math.min(3600, Math.max(15, n)) }; touchValue(container); }
+    };
     host.querySelector('#sBgClear').onchange = (e) => {
       if (e.target.checked) s.template.transparent_bg = true; else delete s.template.transparent_bg;
       state.dirty = true; paintAll(container);
@@ -2777,6 +2988,7 @@ function renderProps(container) {
       rawValue: dsRawValue,
       changed: (rebuild) => (rebuild ? touch(container) : touchValue(container)),
     });
+    renderTapPanel(host, e, s, container);
     return;
   }
 
@@ -3013,10 +3225,12 @@ function renderProps(container) {
     // security-ok(dom-html-sink): labels are esc(t()) or the literals X/Y, values are esc()'d or numbers from the normalised deck, aria text goes through tHtml
     host.innerHTML =
       grp(esc(t('slides.props.position_size')),
-        pair('X', 'pX', -20, 110, 1, e.box.x, '%')
-        + pair('Y', 'pY', -20, 110, 1, e.box.y, '%')
-        + pair(esc(t('slides.props.width')), 'pW', 1, 120, 1, e.box.w, '%')
-        + (e.box.h != null ? pair(esc(t('slides.props.height')), 'pH', 0.2, 110, 0.2, e.box.h, '%') : ''))
+        pair('X', 'pX', -20, 110, 1, boxOf(e).x, '%')
+        + pair('Y', 'pY', -20, 110, 1, boxOf(e).y, '%')
+        + pair(esc(t('slides.props.width')), 'pW', 1, 120, 1, boxOf(e).w, '%')
+        + (boxOf(e).h != null ? pair(esc(t('slides.props.height')), 'pH', 0.2, 110, 0.2, boxOf(e).h, '%') : '')
+        // #1093: in an extra layout, put this element back where the main layout has it.
+        + (shapeOverride(e, false) ? `<div class="sl-row"><button type="button" class="btn btn-secondary btn-sm" id="pShapeReset">${esc(t('slides.shapes.reset_element'))}</button></div>` : ''))
 
       + (GLYPH_KINDS.includes(e.kind) ? grp(esc(t('slides.props.type')),
           `<div class="sl-row"><label for="pFont">${esc(t('slides.props.font'))}</label>
@@ -3091,10 +3305,12 @@ function renderProps(container) {
       // across the stage while somebody is still typing.
       n.onchange = (ev) => apply(ev.target.value, 'num');
     };
-    bindPair('pX', (v) => { e.box.x = v; }, 0);
-    bindPair('pY', (v) => { e.box.y = v; }, 0);
-    bindPair('pW', (v) => { e.box.w = v; }, 0);
-    bindPair('pH', (v) => { e.box.h = v; }, 1);
+    bindPair('pX', (v) => { editBox(e).x = v; }, 0);
+    bindPair('pY', (v) => { editBox(e).y = v; }, 0);
+    bindPair('pW', (v) => { editBox(e).w = v; }, 0);
+    bindPair('pH', (v) => { editBox(e).h = v; }, 1);
+    const shapeReset = host.querySelector('#pShapeReset');
+    if (shapeReset) shapeReset.onclick = () => { resetShapeBox(e); touch(container); };
     bindPair('pSize', (v) => { st.size_cqw = v; }, 1);
     bindPair('pRad', (v) => { st.radius_cqw = v; }, 1);
     bindPair('pOp', (v) => { st.opacity = v; }, 2);
@@ -3150,7 +3366,7 @@ function renderProps(container) {
            * file to every screen showing a slide in it, so "where did this come from" needs an
            * answer somebody can give later.
            */
-          const note = prompt(t('slides.props.font_licence_prompt'), '') || '';   // eslint-disable-line no-alert
+          const note = (await promptDialog({ label: t('slides.props.font_licence_prompt'), value: '' })) || '';
           fd.append('licence_note', note.slice(0, 300));
           const added = await api.postForm('/fonts', fd);
           FONT_CATALOGUE = FONT_CATALOGUE.concat([added]);
@@ -3305,6 +3521,42 @@ function renderProps(container) {
  * The other elements are drawn too, because motion is choreography — you are choosing when THIS
  * element lands relative to the ones around it, not in a vacuum.
  */
+/*
+ * Interactive slides: "When tapped" for one element (server lib/slide-tap.js). Open a web page over
+ * the slide, show another slide of this deck, or go back to where the visitor started. Stored as
+ * e.tap only when set; the server checks every value again.
+ */
+function renderTapPanel(host, e, s, container) {
+  const tap = e.tap || null;
+  const action = tap ? tap.action : '';
+  const others = ((state.deck && state.deck.doc && state.deck.doc.slides) || []).filter((x) => x.id !== s.id);
+  const opt = (v, label, cur) => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(label)}</option>`;
+  const box = document.createElement('div');
+  box.className = 'sl-group';
+  // security-ok(dom-html-sink): labels are esc(t()), slide names and the URL are esc()'d, option values are fixed words or slide ids
+  box.innerHTML = `<p class="sl-legend">${esc(t('slides.tap.title'))}</p>
+    <div class="sl-row"><label for="tAction">${esc(t('slides.tap.action'))}</label>
+      <select class="input" id="tAction">${opt('', t('slides.tap.none'), action)}${opt('url', t('slides.tap.url'), action)}${opt('slide', t('slides.tap.slide'), action)}${opt('back', t('slides.tap.back'), action)}</select></div>
+    ${action === 'url' ? `<div class="sl-row"><label for="tUrl">${esc(t('slides.tap.address'))}</label>
+      <input class="input" id="tUrl" type="url" placeholder="https://" value="${esc(tap.url || '')}"></div>` : ''}
+    ${action === 'slide' ? `<div class="sl-row"><label for="tSlide">${esc(t('slides.tap.which'))}</label>
+      <select class="input" id="tSlide">${others.map((x) => opt(x.id, x.name || x.id, tap.slide)).join('')}</select></div>` : ''}
+    <p class="sl-note">${esc(t(s.template.interactive ? 'slides.tap.note' : 'slides.tap.note_not_waiting'))}</p>`;
+  host.appendChild(box);
+  box.querySelector('#tAction').onchange = (ev) => {
+    const a = ev.target.value;
+    if (!a) delete e.tap;
+    else if (a === 'url') e.tap = { action: 'url', url: (tap && tap.url) || '' };
+    else if (a === 'slide') e.tap = { action: 'slide', slide: others[0] ? others[0].id : '' };
+    else e.tap = { action: 'back' };
+    touch(container);
+  };
+  const url = box.querySelector('#tUrl');
+  if (url) url.oninput = (ev) => { e.tap = { action: 'url', url: ev.target.value.trim() }; touchValue(container); };
+  const sl = box.querySelector('#tSlide');
+  if (sl) sl.onchange = (ev) => { e.tap = { action: 'slide', slide: ev.target.value }; touchValue(container); };
+}
+
 function renderMiniTimeline(container) {
   const host = container.querySelector('#mTimeline');
   const s = slide();
@@ -3387,13 +3639,56 @@ function renderStatus(container) {
       </ul></div>` : '';
 }
 
+/*
+ * QA pass 5 fresh-5: someone else saved this deck since it was opened here (the server answered
+ * 409 DECK_CHANGED). Resolves 'reload' (load their version, dropping the edits made here),
+ * 'overwrite' (save this version over theirs) or null (do nothing yet).
+ */
+function askDeckConflict() {
+  return new Promise((resolve) => {
+    let answer = null;
+    const d = openDialog({
+      title: t('slides.editor.conflict_title'),
+      size: 'sm',
+      html: `<div class="lib-confirm-text"><p class="lib-dialog-message">${esc(t('slides.editor.conflict_body'))}</p></div>
+        <div class="lib-dialog-actions">
+          <button type="button" class="btn btn-secondary" data-cancel>${esc(t('common.cancel'))}</button>
+          <button type="button" class="btn btn-secondary" data-overwrite>${esc(t('slides.editor.conflict_overwrite'))}</button>
+          <button type="button" class="btn btn-primary" data-reload>${esc(t('slides.editor.conflict_reload'))}</button>
+        </div>`,
+      initialFocus: '[data-reload]',
+      onRequestClose: () => { resolve(answer); return true; },
+    });
+    d.root.querySelector('[data-cancel]').addEventListener('click', () => d.requestClose('cancel'));
+    d.root.querySelector('[data-overwrite]').addEventListener('click', () => { answer = 'overwrite'; d.requestClose('confirm'); });
+    d.root.querySelector('[data-reload]').addEventListener('click', () => { answer = 'reload'; d.requestClose('confirm'); });
+  });
+}
+
 async function save(container) {
   if (state.saving) return;
   state.saving = true;
   try {
     const d = state.deck;
     const sent = snapshot();
-    const fresh = await api.put(`/slide-decks/${d.id}`, { name: d.name, doc: d.doc });
+    let fresh;
+    try {
+      // base_revision: the version this editor loaded. A newer one on the server is a 409.
+      fresh = await api.put(`/slide-decks/${d.id}`, { name: d.name, doc: d.doc, base_revision: d.revision || 0 });
+    } catch (e) {
+      if (!(e && e.status === 409 && e.code === 'DECK_CHANGED')) throw e;
+      const choice = await askDeckConflict();
+      if (choice === 'reload') {
+        state.deck = await api.get(`/slide-decks/${d.id}`);
+        state.dirty = false;
+        undoHistory.reset(snapshot());
+        paintAll(container);
+        showToast(t('slides.editor.conflict_reloaded'), 'info');
+        return;
+      }
+      if (choice !== 'overwrite') return;
+      fresh = await api.put(`/slide-decks/${d.id}`, { name: d.name, doc: d.doc, base_revision: e.body && Number.isInteger(e.body.revision) ? e.body.revision : 0 });
+    }
     /*
      * ⚠️ EDITED WHILE THE SAVE WAS IN FLIGHT — or mid-drag when it landed: keep the editor's own
      * document. Swapping in the server's copy here would throw the newer edit away, and a drag in
@@ -3403,7 +3698,7 @@ async function save(container) {
       state.deck = { ...fresh, name: d.name, doc: d.doc };
       renderStatus(container);
       showToast(t('slides.editor.saved'), 'success');
-      return;
+      return true;
     }
     state.deck = fresh; state.dirty = false;
     // What the server stored is now the current state, not an edit to undo.
@@ -3411,13 +3706,15 @@ async function save(container) {
     paintAll(container);
     showToast(t('slides.editor.saved'), 'success');
     pollDsImages(container);
+    return true;
   } catch (e) {
     showToast(e.message || t('slides.editor.save_failed'), 'error');
   } finally { state.saving = false; }
 }
 
 async function publish(container) {
-  if (state.dirty) await save(container);
+  // A save that did not go through (failed, or a conflict left unanswered) does not publish.
+  if (state.dirty && !(await save(container))) return;
   // 3.0 accessibility: list errors/warnings first, with "Publish anyway".
   if (!(await confirmAccessibility('slide_deck', state.deck.id))) return;
   try {
@@ -3657,7 +3954,7 @@ async function aiGenerateLayered(container) {
    * ⚠️ ASKED, NOT ASSUMED. Every other button here costs at most one generation; this one costs
    * four and replaces the whole slide. Both of those are surprises worth one click to avoid.
    */
-  if (!window.confirm(t('slides.editor.ai_layers_confirm', { n: OBJECTS + 1 }))) return;
+  if (!(await confirmDialog({ message: t('slides.editor.ai_layers_confirm', { n: OBJECTS + 1 }) }))) return;
 
   // Same identity trick as the background button: this takes a minute and the operator can move.
   const target = state.deck.doc.slides[state.si];
@@ -3748,7 +4045,7 @@ async function aiGenerate(container) {
   const s = slide();
   const untouched = elementsOf(s).length <= 1
     && Object.values(s.fields || {}).every((v) => !String(v || '').trim() || String(v) === 'New slide' || String(v) === t('slides.editor.new_slide_text'));
-  if (!untouched && !window.confirm(t('slides.ai.replace_warn'))) return;
+  if (!untouched && !(await confirmDialog({ message: t('slides.ai.replace_warn'), danger: true }))) return;
 
   aiBusy = true;
   aiButtonsBusy(container, true);
@@ -3859,10 +4156,12 @@ function deckAspect() {
 }
 
 function isCustomAspect() { return !ASPECT_CHOICES.some(([v]) => v === deckAspect()); }
-function aspectParts() { return deckAspect().split(':').map(Number); }
+/* The shape on the canvas: the extra layout being edited (#1093), else the deck's main shape. */
+function viewAspect() { return activeShape() || deckAspect(); }
+function aspectParts() { return viewAspect().split(':').map(Number); }
 
 /** CSS wants `16/9`, the stored value is `16:9`. */
-function aspectCss() { return deckAspect().replace(':', '/'); }
+function aspectCss() { return viewAspect().replace(':', '/'); }
 
 /*
  * The screen resolution the deck is laid out for, as the AI layout planner sizes text against it:

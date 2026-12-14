@@ -34,7 +34,9 @@ from ..logic import rtsp_relay
 from ..logic import rtsp_tls
 from ..logic import schedule_eval
 from ..logic import wall_zones as wz
+from ..logic import display_name
 from ..logic import preload as PRE
+from ..logic import zone_health as ZH
 from . import slide_cache as SC
 from . import video_poster as VP
 from . import transitions
@@ -48,7 +50,7 @@ EMBED_BASE = "https://screentinker.com"
 YT_BASE = "https://www.youtube.com"
 PRELOAD_LEAD_SEC = 6.0
 SEEK_COOLDOWN_MS = 1200
-ZONE_MIN_SEC = 3
+ZONE_HEALTH_TICK_MS = 2000       # how often a zone's video is checked for a stall (logic/zone_health.py)
 LIVE_RECHECK_MS = 3000
 WALL_ZONE_TICK_MS = 250
 
@@ -151,8 +153,10 @@ class BundleCache:
 
 class ZoneRunner:
     """One zone's rotation (Android ZoneManager.showZoneItem): its own index, a duration timer for
-    images/widgets (min 3s), video advancing on end, a lone clip looping, and a scheduled zone that
-    keeps cycling even with one active item so its windows re-evaluate."""
+    images/widgets (max(1, duration || 10) s, the web player's rule), video advancing on end, a lone
+    clip looping, and a scheduled zone that keeps cycling even with one active item so its windows
+    re-evaluate. A zone's video is kept alive by logic/zone_health.py: a failed or frozen clip moves a
+    rotating zone on, and a lone one is reconnected in place with a backoff."""
 
     def __init__(self, engine, zone, items):
         self.e = engine
@@ -177,9 +181,40 @@ class ZoneRunner:
         self.on_show = None
         self.lone_clip_loops = True
         self.on_end = None
+        self.health = ZH.ZoneHealth()
+        self.health_timer = QTimer()
+        self.health_timer.setInterval(ZONE_HEALTH_TICK_MS)
+        self.health_timer.timeout.connect(self._health_tick)
 
     def stop(self):
         self.timer.stop()
+        self.health_timer.stop()
+        self.health.reset()
+
+    def _health_tick(self):
+        """Every couple of seconds while a clip is on: has the position stopped moving?"""
+        v = getattr(self.e, "video_pos", {}).get(self.sid)
+        pos = v[0] if v and v[3] == self.token else None
+        wait = self.health.observe(time.monotonic() * 1000, pos)
+        if wait is not None:
+            self._recover(wait, "stalled")
+
+    def _recover(self, wait_ms, why):
+        """A failed or frozen clip: a rotating zone moves on now; a lone item is reconnected after the backoff."""
+        it = self.items[self.index] if 0 <= self.index < len(self.items) else None
+        self.e.app.log_remote("warn", "Zone", "'%s': %s %s%s" % (
+            self.zone.get("name") or self.zone.get("id"), it.filename if it else "item", why,
+            "" if self.multi else ", reconnecting in %d s" % (wait_ms // 1000)))
+        if self.multi:
+            self.advance()
+            return
+        token = self.token
+        def again():
+            if self.token != token or self.index < 0:
+                return                     # replaced in the meantime
+            self.health.reconnected()
+            self.show(self.index)
+        QTimer.singleShot(int(wait_ms), again)
 
     @staticmethod
     def sig_of(items):
@@ -198,6 +233,8 @@ class ZoneRunner:
 
     def show(self, frm=0):
         self.timer.stop()
+        self.health_timer.stop()
+        self.health.reset()                # a new item (or the same one again): watch it from scratch
         if not self._skip_advancing and self.index >= 0:
             self.skip_guard.ended(time.monotonic() * 1000 - self.started_ms)
         self._skip_advancing = False
@@ -240,6 +277,9 @@ class ZoneRunner:
                 self.timer.start(1000)
             return
         self.token = rendered
+        # Watch a clip for a stall (a widget or an image has no position to watch).
+        if it.is_clip and not it.is_widget:
+            self.health_timer.start()
         if not self.multi:
             return
         # ⚠️ A widget arrives with no mime_type and Item defaults it to video/mp4, so is_clip asks
@@ -253,9 +293,9 @@ class ZoneRunner:
                     self.timer.start(LIVE_RECHECK_MS)
             # non-live video advances on "ended"; no timer
         elif self.to_end:
-            self.timer.start(PL.play_to_end_wait_ms(max(ZONE_MIN_SEC, it.duration_sec or 10) * 1000))
+            self.timer.start(PL.play_to_end_wait_ms(slot_ms(it)))
         else:
-            self.timer.start(max(ZONE_MIN_SEC, it.duration_sec or 10) * 1000)
+            self.timer.start(int(slot_ms(it)))
 
     def advance(self):
         if self.index >= 0 and self.items:
@@ -298,10 +338,17 @@ class ZoneRunner:
             return
         if event == "ended" and self.to_end and not PL.play_to_end_ended_counts(elapsed):
             return                         # an ENDED in the first seconds is spurious (#215)
+        if event == "ended":
+            self.health_timer.stop()       # a clip that ended on purpose is not a frozen one
         if event in ("ended", "failed") and self.multi:
             self.advance()
         elif event in ("ended", "failed") and self.on_end is not None:
             self.on_end(event)
+        elif event == "failed":
+            # A lone item that failed used to sit there until the player restarted: reconnect it.
+            wait = self.health.error(time.monotonic() * 1000)
+            if wait is not None:
+                self._recover(wait, "failed")
 
 
 class WallZone:
@@ -337,7 +384,7 @@ class PlaybackEngine:
         self.shaders = transitions.ShaderLibrary(app.transitions_dir, os.path.join(app.config.state_dir, "shaders"))
         self.controller = PlaylistController(
             on_item_changed=self._on_item_changed,
-            on_playlist_empty=lambda: self._idle("No content assigned", "Assign a playlist to this display from the dashboard."),
+            on_playlist_empty=self._idle_no_content,
             on_request_refresh=app.request_refresh,
             on_nothing_scheduled=lambda: self._idle("Nothing scheduled right now", ""),
             on_waiting_for_content=lambda: self._idle("Waiting for content", "Downloading…"),
@@ -357,6 +404,7 @@ class PlaybackEngine:
         self.chime_gate = QC.Gate()
         self.timezone = None
         self.mode = "single"
+        self.zones_label = None            # what a multi-zone layout is called (announce_zones)
         self.zones = []
         self.zone_runners = {}
         self.main_token = None
@@ -368,6 +416,7 @@ class PlaybackEngine:
         self.acked = set()
         self.orientation = None
         self.wall = None                   # {'id','leader','group':bool}
+        self._wall_panel = False           # the last payload had a wall_config
         self.group_id = None
         self.video_pos = {}                # surface -> (pos_ms, dur_ms, at)
         self.speed = 1.0
@@ -439,6 +488,25 @@ class PlaybackEngine:
         if k is not None:
             k.hide()
 
+    def _held_interactive_slide(self, it):
+        """An interactive slide (server ws/deviceSocket.js asInteractiveSlides: a slide sent as an
+        interactive webpage) whose page and fonts are on disk (#969)."""
+        pages = getattr(self.app, "slide_pages", None)
+        raw = it.raw if isinstance(it.raw, dict) else {}
+        return bool(it.is_widget and raw.get("interactive_slide") is True and pages is not None
+                    and SC.safe_id(it.widget_id) and SC.holds_page(raw) and pages.is_ready(self.slide_key(it)))
+
+    def kiosk_failed(self):
+        """The kiosk's page could not be shown and nobody was using it (ui/kiosk.py skip). An
+        interactive slide held on disk plays from there for the rest of its turn; anything else
+        advances, as before."""
+        it = self.main_item
+        if it is not None and self.main_token is None and self._held_interactive_slide(it) \
+                and self.kiosk_config(it) is not None:
+            self._on_item_changed(it)
+            return
+        self.controller.next()
+
     def kiosk_config(self, it):
         """#473: the interactive config for this item when it may play interactively HERE, else None.
         Fullscreen only: in zones, on a video wall, in a synced group or as a follower one screen
@@ -451,6 +519,14 @@ class PlaybackEngine:
         if self.mode != "single" or self.wall or self.group_id or self.controller.wall_follower:
             return None
         return cfg
+
+    def _idle_no_content(self):
+        # A wall panel plays the wall's content and the server refuses a playlist on the panel itself,
+        # so "assign a playlist to this display" would send the operator to a control that says no.
+        if self._wall_panel:
+            self._idle("No content assigned", "This screen is part of a video wall with nothing assigned yet.")
+        else:
+            self._idle("No content assigned", "Assign a playlist to this display from the dashboard.")
 
     def _idle(self, title, detail):
         self._hide_kiosk()
@@ -494,6 +570,7 @@ class PlaybackEngine:
         self._apply_orientation(p.get("orientation"))
         assignments = [a for a in (p.get("assignments") or []) if isinstance(a, dict)]
         wall = p.get("wall_config") if isinstance(p.get("wall_config"), dict) else None
+        self._wall_panel = wall is not None   # read by _idle_no_content
         layout = p.get("layout") if isinstance(p.get("layout"), dict) else None
         zones = [z for z in (layout or {}).get("zones") or [] if isinstance(z, dict)]
         group = (p.get("group_sync") or {}).get("group_id") if isinstance(p.get("group_sync"), dict) else None
@@ -527,6 +604,7 @@ class PlaybackEngine:
             if on_canvas:
                 # The WALL's layout: every zone on the shared clock, drawn on the wall canvas.
                 self._enter_wall_zones(wall, zones, assignments)
+                self.announce_zones(layout)
                 return
             self._enter_single()
         else:
@@ -534,6 +612,7 @@ class PlaybackEngine:
             if len(zones) > 1:
                 self._enter_zones(zones, assignments)
                 self._exit_group()
+                self.announce_zones(layout)
                 return
             self._enter_single()
         if self.controller.held and self.controller.interrupts_changed(assignments):
@@ -681,6 +760,16 @@ class PlaybackEngine:
             self.stage.set("zones", [])
         self.mode = "single"
         self.stage.set("layoutMode", "single")
+
+    def announce_zones(self, layout):
+        """A multi-zone layout is on screen: name it to the dashboard (QA hands4-1). No single item is
+        "what is playing", so the card and the status screen read the layout's name, else
+        "Multi-zone layout", instead of whatever played full screen last ("unknown")."""
+        self.zones_label = display_name.layout_name(layout)
+        self.app.emit("device:playback-state", {"device_id": self.config.device_id,
+                                                 "current_content_id": "",
+                                                 "content_name": self.zones_label,
+                                                 "position_sec": 0})
 
     def _enter_zones(self, zones, assignments):
         spec = [{"id": str(z.get("id")), "name": z.get("name") or "",
@@ -974,16 +1063,25 @@ class PlaybackEngine:
         # #473: an interactive webpage item plays in its own fresh view (ui/kiosk.py), loading the
         # site TOP-LEVEL so its forms, cookies and navigation work and the allowlist can see them.
         cfg = self.kiosk_config(it)
+        key = "%s|%d" % (it.key, it.widget_rev)
+        if cfg is not None and self._held_interactive_slide(it):
+            k = self._kiosk()
+            if getattr(k, "failed_recently", None) and k.failed_recently(key):
+                # The live page failed (the server is unreachable): the slide plays from its held
+                # copy, passively, as any slide does offline, until the kiosk's back-off lets it
+                # try the live page again. Before, it was skipped every loop (QA pass 3, players-4).
+                log.info("interactive slide %s: live page unavailable, playing its held copy", it.widget_id)
+                cfg = None
         if cfg is not None:
             self.stage.clearSurface.emit("main")      # nothing keeps playing underneath it
             self.main_token, self.main_item = None, it
-            key = "%s|%d" % (it.key, it.widget_rev)
             self._kiosk().show(key, cfg, it.widget_id)
             att = getattr(self.app, "attract", None)
             if att is not None:
                 att.on_kiosk_shown(key, it)     # #1006: arm (or keep) the idle attract clock
             self.app.emit("device:playback-state", {"device_id": self.config.device_id,
                                                      "current_content_id": it.widget_id or "",
+                                                     "content_name": display_name.item_name(it),
                                                      "position_sec": 0})
             return
         self._hide_kiosk()
@@ -995,6 +1093,7 @@ class PlaybackEngine:
             self.main_token, self.main_item = None, it
             self.app.emit("device:playback-state", {"device_id": self.config.device_id,
                                                      "current_content_id": it.content_id or "",
+                                                     "content_name": display_name.item_name(it),
                                                      "position_sec": 0})
             return
         # Group/wall followers loop video (and audio) so they never freeze between leader updates.
@@ -1011,6 +1110,7 @@ class PlaybackEngine:
         self.align_pending = True
         self.app.emit("device:playback-state", {"device_id": self.config.device_id,
                                                  "current_content_id": it.content_id or it.widget_id or "",
+                                                 "content_name": display_name.item_name(it),
                                                  "position_sec": 0})
         self.preload_timer.start()
 
@@ -1603,6 +1703,7 @@ class PlaybackEngine:
         first item (web, Android); a step that keeps the stage never comes here."""
         self._zone_spec_sig = None
         self._enter_zones(step.zones, step.assignments())
+        self.zones_label = display_name.layout_name({"name": getattr(step, "layout_name", None)})
         for zid, r in self.zone_runners.items():
             r.on_show = (lambda it, z=zid, lid=step.layout_id: self.campaign_log_play(it, z, lid))
 
@@ -1611,6 +1712,7 @@ class PlaybackEngine:
         that plays once to its end and calls on_end(event), False when its duration times it."""
         it = Item.parse(step.item)
         self._zone_spec_sig = None
+        self.zones_label = display_name.item_name(it)      # one item, full screen: its own name
         self._enter_zones([campaign_logic.full_screen_zone(it.fit_mode)],
                           [campaign_logic.full_screen_assignment(step.item)])
         r = self.zone_runners.get(campaign_logic.FULL_ZONE_ID)

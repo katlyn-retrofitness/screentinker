@@ -41,7 +41,12 @@ list and the activity log.
 prefetch all open any address they see with `GET`, so a hook address pasted into a chat or an email
 would call the hook. For a sender that can't `POST`, switch on **Also accept GET requests** on the
 hook; it then takes the query parameters as its body. A `GET` to a hook without it answers the same
-`404` as a wrong address.
+`404` as a wrong address. A `HEAD` never runs a hook, whether or not `GET` is on: it always answers
+that `404`, and is not recorded in the hook's calls.
+
+**A body that isn't valid JSON is refused.** A request sent as JSON (or that starts with `{` or `[`)
+that doesn't parse, for example one cut off mid-send, answers `400` with
+`"The body is not valid JSON."`, for every kind of hook, and nothing runs.
 
 ### Security
 
@@ -85,6 +90,10 @@ are shown as text, never as HTML.
 
 - **Raise.** The alert appears on screens in scope, the same way an emergency feed alert does: the
   alert card, or the playlist you chose. Head office emergency alerts still come first.
+- **Video walls.** An alert is never left off a wall panel, and a wall shows it as one: when the
+  scope reaches any panel of a wall (one screen, a group or a tag holding part of it), every panel
+  of that wall shows the alert, and the card spans the whole wall. The same holds for emergency
+  feeds.
 - **Shows at once.** The alert card replaces whatever is on screen immediately, mid-video if
   need be, and the all-clear brings the playlist back just as quickly. Ordinary playlist edits
   still wait for the current item to finish. (The card is sent with `interrupt: true`; see
@@ -104,6 +113,41 @@ are shown as text, never as HTML.
 - **Testing.** **Test** runs the hook for real: the alert shows on screens until it is cleared,
   ends, or you press **End now**.
 
+### Raise an emergency alert from the dashboard
+
+No hook to build first: **Raise an emergency alert** on the Screens page (and on the Alerts page)
+asks for a headline and a message and shows them on every screen in the workspace at once. It is
+the same machinery as an emergency hook. The first time, the workspace gets a hook named
+"Emergency alert (dashboard)" on every screen, listed on the Automation page like any other (switch
+it off there to stop the button working). While an alert from any emergency or mass notification
+hook is live, the Screens page shows a red banner with **End now**, which ends them all.
+
+The banner shows for everyone who can see the Screens page, also for a member group that hides
+Automation (the live status, `GET /api/automation/emergency`, stays readable for them; raising and
+ending stay behind Automation, and their answer has `can_raise: false`). An alert an **emergency feed**
+(CAP) is showing on this workspace's screens has its own banner there too, with a link to Emergency
+feeds and no End now: it ends when the feed drops it.
+
+**Every workspace at once.** An organization owner or admin (in an organization with more than one
+workspace) also gets **Every workspace in the organization** in the dialog: the same alert is raised
+in each workspace, through each workspace's own dashboard hook, with an audit entry in each. A
+workspace that cannot take it (replicated over the mesh, or its dashboard hook switched off) is
+skipped and named. While alerts are live in more than one workspace, the banner also has **End in
+all N workspaces**. For alerts fired by triggers on the screens themselves, use Corporate emergency
+alerts instead.
+
+Workspace admins only, like every hook (the organization-wide form: organization owners and admins
+only). The API behind it (JWT only, under `/api/automation`):
+
+| Method and path | What it does |
+|---|---|
+| `GET /emergency` | `{ live: [{hook_id, hook_name, headline, severity, expires}], screens, can_raise, cap_live: [{feed_id, feed_name, headline, message, severity, expires}], cap_screens }`, plus `can_raise_org`, `org_workspaces` and `org_live: { workspaces, screens }` for an organization admin. Open to anyone who sees Screens, Automation hidden or not |
+| `POST /emergency/raise` | `{ headline, message, expires_min?, organization? }`; `{ ok, raised, screens, hook_id }`. 409 `EMERGENCY_HOOK_DISABLED` when the dashboard hook is switched off. With `organization: true`: `{ ok, organization, screens, workspaces: [{ id, name, ok, screens, error?, code? }], skipped }`, 403 `EMERGENCY_ORG_ADMIN_REQUIRED` for anyone who is not an organization owner or admin |
+| `POST /emergency/end` | ends every live alert of the workspace's emergency and mass notification hooks; `{ ok, ended, screens }`. With `{ organization: true }`: in every workspace of the organization, `{ ok, organization, ended, screens, workspaces }` |
+
+**Test** on a hook card also answers `raised`, `cleared` and `screens`, so the dashboard words the
+result in your language.
+
 ### Mass notification: Alertus, InformaCast, CAP
 
 Point the system's webhook, or its "CAP to IP" / "HTTP POST" output, at a **Mass notification**
@@ -116,7 +160,8 @@ hook.
   its cancel is treated as a retry and stays off screens. A clear from the hook itself (a JSON
   all-clear, say) is not final, and the alert can be raised again.
 - **Not shown.** `Exercise`, `Test` and `System` messages never take a screen.
-- **Expiry.** With no `<expires>`, an alert ends after the minutes you set, 120 by default.
+- **Expiry.** With no `<expires>`, an alert ends after the minutes you set, 120 by default, counted from when the alert reaches the server (or its `<sent>` or `<effective>` time, if that is later), so a delayed or retransmitted alert still shows and a scheduled one gets its full window. An alert whose own `<expires>` has already passed is not shown, and the reply says `already expired`.
+- **Start.** An alert shows as soon as it arrives, even when its `<sent>` is a little ahead of the server's clock (the sender's clock running fast). Only an `<effective>` later than `<sent>` is a schedule: the alert is stored, goes up on the screens at that time (checked every 15 seconds), and the reply says `scheduled to show from ...`. An alert whose `<expires>` is at or before its own `<effective>` ends before it starts: it is stored but never shown or counted as raised, and the reply says `expires before it takes effect (expires ..., effective ...) and is not shown`.
 
 **JSON.** The usual field names are found by themselves, at the top level or under `data`, `alert`,
 `message`, `notification`, `payload`, `event` or `incident`:
@@ -150,6 +195,8 @@ would. The screen still decides whether the trigger applies.
   without one is counted as "have triggers switched off".
 - **Allowed sources.** The trigger must accept HTTP as a source.
 - **Head office alerts.** Head office emergency alerts can't be fired from a hook.
+- **Switched off.** A trigger that is switched off is not on any screen, so the hook answers `409`
+  with `"That trigger is switched off."` and nothing is sent.
 
 ### Update a table
 
@@ -162,6 +209,10 @@ list of lists is matched by position. **Rows** says where they are in the reques
 - **Add rows**
 
 A table keeps at most 200 rows.
+
+**A call with no rows changes nothing.** An empty body, `{}`, an object that names none of the
+table's columns, or a list whose rows have a value for none of them answers `400` and leaves the
+table as it was, in every mode. A single object is taken as one row only when it names a column.
 
 **Test** on a table hook changes nothing: it checks the hook against an empty list of rows and says
 what it would do. Send real rows to the hook's address to try it for real.
@@ -178,6 +229,12 @@ taken from a field. Then the screens go back.
 - **What it never overrides.** It never applies to a screen on a **head office playlist**, and an
   emergency alert still comes first.
 - **Tags.** A tag scope is resolved to the screens with that tag when the switch starts.
+- **Video walls.** A wall switches as one, the same rule as assigning or scheduling a playlist on a
+  wall panel. A panel is switched only when every panel of its wall is in scope (the whole workspace,
+  or a group or tag that holds the whole wall); then the wall plays the playlist across all its
+  panels. Panels of a wall the scope reaches only in part keep the wall's playlist and the result
+  says how many were left out. A switch on one panel alone (a single screen that is a wall panel)
+  is refused with `WALL_PANEL`.
 
 ## Zapier
 
@@ -241,13 +298,18 @@ endpoints are in the [API reference](openapi.yaml):
 
 **Deliveries to a subscribed webhook:**
 
-- **Body.** A `POST` of the event as JSON.
+- **Body.** A `POST` of the event as JSON. `event` is always the event type, such as
+  `emergency_raised`. For emergencies, the alert's own event name (such as "Fire alarm") is in
+  `alert_event`.
 - **Headers:**
   - `X-ScreenTinker-Event: <event>`
   - `X-ScreenTinker-Delivery: <id>`
   - `X-ScreenTinker-Signature: t=<unix>,v1=<hex HMAC-SHA256 of "t.body">`, using the subscription's
     `signing_secret`
 - **Address rules.** The target must be `https` on a public address. Redirects are not followed.
+  A target on a loopback, private or cloud metadata address is refused when you subscribe (`400`,
+  with the reason). If an address that was public later resolves to one of those, its deliveries
+  fail at once with "The address is not allowed" and are not retried.
 - **410 Gone.** The subscription is removed, which is Zapier's convention.
 - **Other failures.** Retried after 1, 5, 30 and 120 minutes, then kept as failed. The Automation
   page shows each subscriber's deliveries.

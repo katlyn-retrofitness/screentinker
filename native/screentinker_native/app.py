@@ -34,6 +34,7 @@ from . import capabilities
 from .config import Config
 from .logic import screen_share
 from .logic import identify
+from .logic import display_name
 from .logic.kiosk import SessionQueue
 from .logic.offline_play_queue import OfflinePlayQueue, make_play, new_id
 from .net import device_http, onvif_relay
@@ -158,7 +159,7 @@ class App:
             camera_override=self.config.system_value("audience_camera"))
         c = self.engine.controller
         self.kiosk = KioskSession(self.stage, self.config.state_dir, hold=c.hold, release=self._kiosk_released,
-                                  skip=c.next, error=self.send_kiosk_error, session_end=self._kiosk_session_end)
+                                  skip=self.engine.kiosk_failed, error=self.send_kiosk_error, session_end=self._kiosk_session_end)
         self.kiosk.recover()
         # #1006: the idle attract loop over the kiosk item (ui/attract.py).
         self.attract = AttractLoop(self)
@@ -552,7 +553,7 @@ class App:
         if self.link.connected:
             self._offline_open = None
             p = {"device_id": self.config.device_id, "event": event, "content_id": cid or None,
-                 "content_name": item.filename}
+                 "content_name": display_name.item_name(item)}
             if event == "play_start":
                 p["duration_sec"] = item.duration_sec if item.duration_sec > 0 else None
             else:
@@ -563,7 +564,7 @@ class App:
         # is DISCARDED — a fabricated start time in a customer report is worse than a missing row.
         now = int(time.time())
         if event == "play_start":
-            self._offline_open = (cid, item.filename, now)
+            self._offline_open = (cid, display_name.item_name(item), now)
         else:
             o, self._offline_open = self._offline_open, None
             if o and o[0] == cid:
@@ -579,7 +580,7 @@ class App:
             self._offline_open = None
             return
         self.emit("device:play-event", {"device_id": self.config.device_id, "event": "play_end",
-                                        "content_id": cid or None, "content_name": item.filename,
+                                        "content_id": cid or None, "content_name": display_name.item_name(item),
                                         "completed": False, "skipped": True, "elapsed_ms": int(max(0, elapsed_ms))})
 
     def campaign_play_start(self, item, zone_id, layout_id):
@@ -591,7 +592,7 @@ class App:
         raw = item.raw or {}
         p = {"device_id": self.config.device_id, "event": "play_start",
              "content_id": (item.content_id or item.widget_id or None),
-             "content_name": raw.get("filename") or raw.get("widget_name") or raw.get("title") or item.filename,
+             "content_name": display_name.item_name(item),
              "duration_sec": item.duration_sec if item.duration_sec > 0 else None,
              "zone_id": zone_id or None, "layout_id": layout_id or None}
         if item.widget_id:
@@ -1247,11 +1248,11 @@ class App:
         else:
             state = "offline"
         if self.engine.mode in ("zones", "wallzones"):
-            playing = "multi-zone layout"
+            playing = getattr(self.engine, "zones_label", None) or display_name.ZONES
         else:
             c = self.engine.controller
             it = c.current_item if c.has_content_on_screen else None
-            playing = it.filename if it is not None else ""
+            playing = display_name.item_name(it) if it is not None else ""
         return {"state": state, "pairing_code": self.config.get("pairing_code") or "",
                 "name": self.config.get("device_name") or "", "server": self.config.server_url,
                 "playing": playing, "blanked": self.blanked, "version": VERSION,
@@ -1766,7 +1767,14 @@ def _main(argv=None):
     qInstallMessageHandler(_qt_msg)
 
     # WebEngine must be initialised before the application object exists.
-    from PySide6.QtWebEngineQuick import QtWebEngineQuick
+    try:
+        from PySide6.QtWebEngineQuick import QtWebEngineQuick
+    except ImportError as e:
+        # PySide6 6.10+ ships QtWebEngine as a separate wheel, so a pip install of Essentials and
+        # Addons alone has none (QA pass 3, players-7). Say what to install instead of a traceback.
+        raise SystemExit(
+            "ScreenTinker needs Qt WebEngine for Python (%s). Install it with "
+            "'pip install PySide6-WebEngine' (Debian: python3-pyside6.qtwebenginequick)." % e)
     os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--autoplay-policy=no-user-gesture-required")
     from .ui import slide_scheme
     slide_scheme.register()             # #969: before initialize(), Qt reads the scheme list once

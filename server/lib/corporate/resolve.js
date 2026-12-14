@@ -267,10 +267,76 @@ function groupFills(db, group, playlistId) {
  * the fills the group's members play. null = cannot sync. A dark mandate has nothing to play, so
  * nothing to sync.
  */
-function syncKeyForGroup(db, group) {
+/*
+ * What a group's members play when no mandate covers it: the group's playlist, or, while one of the
+ * GROUP's own schedules runs, that schedule's playlist (QA time-1). A group schedule outranks the
+ * group playlist in the resolver, so matching on group.playlist_id alone dropped every member out
+ * of sync for exactly as long as the schedule ran. Read from the members' own columns (what the
+ * scheduler last wrote and the resolver actually serves), so it can never disagree with what they
+ * play. Members that report different zones can switch at different minutes: this is the playlist
+ * most members are on (the group's main key, for the dashboard); the members on the other one are a
+ * cohort of their own (groupPlaylistsNow, syncKeyForGroup's `cohort`) and stay synced together.
+ */
+/*
+ * Every playlist the group's members are synced on right now, each its own cohort (QA
+ * regression-p3-4): the group's playlist, plus each of the group's running schedules that a member
+ * is on. A local-time group schedule across zones switches London at 09:00 London and New York at
+ * 09:00 New York, and in between the members still on the group playlist must stay synced with each
+ * other, not drop out because the majority moved. Same reading as groupPlaylistNow.
+ */
+function groupPlaylistsNow(db, group) {
+  const out = [];
+  if (group.playlist_id) out.push(group.playlist_id);
+  if (!group.id) return out;
+  try {
+    for (const r of db.prepare(`SELECT DISTINCT d.scheduled_playlist_id AS pid
+        FROM device_group_members m JOIN devices d ON d.id = m.device_id
+        JOIN device_resolved_playlist r ON r.device_id = d.id AND r.playlist_id = d.scheduled_playlist_id
+       WHERE m.group_id = ? AND d.scheduled_playlist_id IS NOT NULL
+         AND EXISTS (SELECT 1 FROM schedules s WHERE s.group_id = m.group_id AND s.enabled = 1
+                        AND s.playlist_id = d.scheduled_playlist_id)
+       ORDER BY pid`).all(group.id)) {
+      if (!out.includes(r.pid)) out.push(r.pid);
+    }
+  } catch (_) { /* views degraded: the group playlist alone */ }
+  return out;
+}
+
+function groupPlaylistNow(db, group) {
+  const base = group.playlist_id || null;
+  if (!group.id) return base;
+  let row;
+  try {
+    row = db.prepare(`SELECT d.scheduled_playlist_id AS pid, COUNT(*) AS n
+        FROM device_group_members m JOIN devices d ON d.id = m.device_id
+        JOIN device_resolved_playlist r ON r.device_id = d.id AND r.playlist_id = d.scheduled_playlist_id
+       WHERE m.group_id = ? AND d.scheduled_playlist_id IS NOT NULL
+         AND EXISTS (SELECT 1 FROM schedules s WHERE s.group_id = m.group_id AND s.enabled = 1
+                        AND s.playlist_id = d.scheduled_playlist_id)
+       GROUP BY d.scheduled_playlist_id ORDER BY n DESC, pid ASC LIMIT 1`).get(group.id);
+  } catch (_) { return base; }
+  if (!row) return base;
+  if (base) {
+    const onBase = db.prepare(`SELECT COUNT(*) AS n FROM device_group_members m
+        JOIN device_resolved_playlist r ON r.device_id = m.device_id
+       WHERE m.group_id = ? AND r.playlist_id = ?`).get(group.id, base).n;
+    if (onBase > row.n) return base;
+  }
+  return row.pid;
+}
+
+/*
+ * `cohort` (a playlist id, the one a given member resolves to) asks for THAT member's sync key:
+ * the cohort itself when it is one of groupPlaylistsNow, else null. Without it: the group's main
+ * key (what most members are on), as before. A head office mandate has one key for the whole
+ * group whatever is asked.
+ */
+function syncKeyForGroup(db, group, cohort) {
   if (!group) return null;
   db = db || dbOf();
-  if (!runtime.active(db)) return group.playlist_id || null;
+  const local = () => (cohort === undefined ? groupPlaylistNow(db, group)
+    : (cohort && groupPlaylistsNow(db, group).includes(cohort) ? cohort : null));
+  if (!runtime.active(db)) return local();
   const g = group.id ? { id: group.id, workspace_id: group.workspace_id || wsOfGroup(db, group.id) } : group;
   const m = groupCoverage(db, g);
   if (m) {
@@ -279,8 +345,26 @@ function syncKeyForGroup(db, group) {
     try { sig = signatureFor(groupFills(db, g, m.playlist_id)); } catch (_) { sig = ''; }
     return keyOf(m.playlist_id, sig);
   }
-  return group.playlist_id || null;
+  return local();
 }
+
+/** Every sync key the group has right now: one per cohort (a mandate: its one key). */
+function groupSyncKeys(db, group) {
+  if (!group) return [];
+  db = db || dbOf();
+  const main = syncKeyForGroup(db, group);
+  if (main && String(main).includes('|')) return [main];
+  if (runtime.active(db)) {
+    const g = group.id ? { id: group.id, workspace_id: group.workspace_id || wsOfGroup(db, group.id) } : group;
+    const m = groupCoverage(db, g);
+    if (m) return main ? [main] : [];
+  }
+  return groupPlaylistsNow(db, group);
+}
+
+const resolvedPlaylistOf = (db, deviceId) => {
+  try { return db.prepare('SELECT playlist_id FROM device_resolved_playlist WHERE device_id = ?').get(deviceId)?.playlist_id || null; } catch (_) { return null; }
+};
 
 function wsOfGroup(db, groupId) {
   try { return (db || dbOf()).prepare('SELECT workspace_id FROM device_groups WHERE id = ?').get(groupId)?.workspace_id || null; } catch (_) { return null; }
@@ -310,12 +394,12 @@ const baseOf = (key) => String(key).split('|')[0];
 /**
  * Sync-eligible members of a group, with the given device columns. THE ONE definition used by
  * groupSyncMembers, syncDecisionFor and groupSenderEligible (critique R2: a fourth reader was
- * missed once). Inactive -> the exact pre-feature SQL.
+ * missed once). Inactive -> the pre-feature SQL, keyed on groupPlaylistNow.
  */
-function syncMembers(db, group, columns) {
+function syncMembers(db, group, columns, cohort) {
   db = db || dbOf();
   if (!group) return [];
-  const key = syncKeyForGroup(db, group);
+  const key = syncKeyForGroup(db, group, cohort);
   if (!key) return [];
   const rows = db.prepare(`
     SELECT ${columns}${keyNeedsSignature(db, key) ? ', d.id AS __sync_id' : ''} FROM devices d
@@ -331,7 +415,9 @@ function syncMembers(db, group, columns) {
 function isSyncMember(db, group, deviceId) {
   db = db || dbOf();
   if (!group || !group.sync_enabled) return false;
-  const key = syncKeyForGroup(db, group);
+  // The member's own cohort (regression-p3-4): a member on the group playlist while another
+  // cohort runs a schedule is still a member, of the group playlist's cohort.
+  const key = syncKeyForGroup(db, group, resolvedPlaylistOf(db, deviceId));
   if (!key) return false;
   const ok = !!db.prepare(`
     SELECT 1 FROM device_group_members dgm
@@ -344,18 +430,19 @@ function isSyncMember(db, group, deviceId) {
 
 /**
  * The device's sync group: a sync-enabled group it belongs to whose key matches the device's.
- * Inactive -> the exact pre-feature query (groups whose playlist_id IS the device's playlist).
+ * Inactive -> the pre-feature match (groups whose CURRENT playlist, groupPlaylistNow, is the device's).
  */
 function deviceSyncGroup(db, deviceId, devicePlaylistId) {
   db = db || dbOf();
   if (!devicePlaylistId) return null;
   if (!runtime.active(db)) {
+    // Matched on what the group plays NOW (groupPlaylistNow: its playlist, or its running schedule's).
     return db.prepare(`
       SELECT g.id, g.sync_enabled, g.playlist_id, g.leader_device_id, g.sync_backend
       FROM device_groups g JOIN device_group_members dgm ON dgm.group_id = g.id
-      WHERE dgm.device_id = ? AND g.sync_enabled = 1 AND g.playlist_id = ?
-      ORDER BY g.name ASC, g.id ASC LIMIT 1
-    `).get(deviceId, devicePlaylistId) || null;
+      WHERE dgm.device_id = ? AND g.sync_enabled = 1
+      ORDER BY g.name ASC, g.id ASC
+    `).all(deviceId).find((g) => groupPlaylistsNow(db, g).includes(devicePlaylistId)) || null;
   }
   const candidates = db.prepare(`
     SELECT g.id, g.workspace_id, g.sync_enabled, g.playlist_id, g.leader_device_id, g.sync_backend
@@ -365,7 +452,7 @@ function deviceSyncGroup(db, deviceId, devicePlaylistId) {
   `).all(deviceId);
   let deviceKey;   // computed once, and only if some group's key needs the signature
   for (const g of candidates) {
-    const gk = syncKeyForGroup(db, g);
+    const gk = syncKeyForGroup(db, g, devicePlaylistId);
     if (!gk || baseOf(gk) !== devicePlaylistId) continue;
     if (keyNeedsSignature(db, gk)) {
       if (deviceKey === undefined) deviceKey = syncKeyForDevice(db, deviceId);
@@ -393,8 +480,8 @@ function pausedCounts(db, workspaceId) {
   try {
     for (const r of db.prepare(`
       SELECT CASE WHEN d.playlist_source = 'none' AND d.scheduled_playlist_id IS NULL THEN NULL ELSE COALESCE(
-               d.scheduled_playlist_id, CASE WHEN d.playlist_source = 'device' THEN d.playlist_id END,
-               i.wall_playlist_id, i.group_playlist_id, d.playlist_id) END AS would_play
+               d.scheduled_playlist_id, CASE WHEN d.playlist_source = 'device' AND d.wall_id IS NULL THEN d.playlist_id END,
+               i.wall_playlist_id, i.group_playlist_id, CASE WHEN d.wall_id IS NULL THEN d.playlist_id END) END AS would_play
         FROM devices d
         JOIN device_inherited_playlist i ON i.device_id = d.id
         JOIN device_resolved_playlist r ON r.device_id = d.id
@@ -409,5 +496,5 @@ module.exports = {
   pausedCounts,
   mandateFor, mandatesFor, groupCoverage, mandatedMembers,
   publishedMarkers, fillCandidates, fillsForDevice, signatureFor, signaturesForPlaylist, scopeRank,
-  syncKeyForGroup, syncKeyForDevice, syncMembers, isSyncMember, deviceSyncGroup,
+  syncKeyForGroup, syncKeyForDevice, syncMembers, isSyncMember, deviceSyncGroup, groupSyncKeys, resolvedPlaylistOf,
 };

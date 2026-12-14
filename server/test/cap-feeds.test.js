@@ -205,6 +205,42 @@ test('scope: a group-scoped feed reaches the group only; screens that leave the 
   await api('PUT', `/api/cap-feeds/${F}`, { scopes: [{ scope_kind: 'workspace' }] });
 });
 
+test('regression-p3-1: a scope that reaches one panel of a video wall puts the card on the whole wall', async () => {
+  // One panel alone used to get the alert laid out across the whole wall's canvas, so it showed only
+  // its slice of the card (cut at the seam) while the other panel kept playing. A wall switches as
+  // one, and an alert is never left out: the whole wall shows the card, and still as a wall.
+  const WALL = 'wall-cap-p3', PA = 'd-cap-p3-a', PB = 'd-cap-p3-b';
+  for (const id of [PA, PB]) {
+    db.prepare("INSERT INTO devices (id, user_id, workspace_id, name, pairing_code, playlist_id, playlist_source) VALUES (?, ?, ?, ?, ?, ?, 'device')")
+      .run(id, ADMIN, WS, id, crypto.randomUUID().slice(0, 6), PL);
+  }
+  db.prepare('INSERT INTO video_walls (id, user_id, workspace_id, name, leader_device_id, playlist_id) VALUES (?, ?, ?, ?, ?, ?)').run(WALL, ADMIN, WS, 'East', PA, PL);
+  db.prepare('INSERT INTO video_wall_devices (wall_id, device_id, grid_col, grid_row) VALUES (?, ?, 0, 0), (?, ?, 1, 0)').run(WALL, PA, WALL, PB);
+  db.prepare('UPDATE devices SET wall_id = ? WHERE id IN (?, ?)').run(WALL, PA, PB);
+  try {
+    let r = await api('PUT', `/api/cap-feeds/${F}`, { scopes: [{ scope_kind: 'device', scope_id: PA }] });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(r.body.screens_in_scope, 2, 'both panels of the wall');
+    assert.deepEqual(feeds.devicesInScope(db, db.prepare('SELECT * FROM cap_feeds WHERE id = ?').get(F)).sort(), [PA, PB].sort());
+    assert.deepEqual(shows(PA), ['CARD']);
+    assert.deepEqual(shows(PB), ['CARD'], 'the panel outside the scope shows the card too');
+    assert.ok(build(PA).wall_config && build(PB).wall_config, 'as one wall: the card spans it');
+    assert.deepEqual(shows(D_IN), ['own.png'], 'a screen outside the scope is untouched');
+    // A group holding one panel does the same.
+    db.prepare('INSERT INTO device_group_members (group_id, device_id) VALUES (?, ?)').run(G, PB);
+    r = await api('PUT', `/api/cap-feeds/${F}`, { scopes: [{ scope_kind: 'group', scope_id: G }] });
+    assert.deepEqual(shows(PA), ['CARD']);
+    assert.deepEqual(shows(PB), ['CARD']);
+  } finally {
+    db.prepare('DELETE FROM device_group_members WHERE device_id = ?').run(PB);
+    db.prepare('UPDATE devices SET wall_id = NULL WHERE id IN (?, ?)').run(PA, PB);
+    db.prepare('DELETE FROM video_wall_devices WHERE wall_id = ?').run(WALL);
+    db.prepare('DELETE FROM video_walls WHERE id = ?').run(WALL);
+    db.prepare('DELETE FROM devices WHERE id IN (?, ?)').run(PA, PB);
+    await api('PUT', `/api/cap-feeds/${F}`, { scopes: [{ scope_kind: 'workspace' }] });
+  }
+});
+
 test('a feed with a playlist plays it instead of the card (and the card if that playlist is empty)', async () => {
   let r = await api('PUT', `/api/cap-feeds/${F}`, { playlist_id: ALERT_PL });
   assert.equal(r.status, 200);
@@ -280,4 +316,44 @@ test('the test endpoint reports what a feed would show, without saving anything'
   assert.equal(db.prepare('SELECT COUNT(*) n FROM cap_feeds').get().n, before);
   const ed = await api('POST', '/api/cap-feeds/test', { url: 'https://example.org/feed' }, EDITOR);
   assert.equal(ed.status, 403);
+});
+
+/*
+ * regression-2: a push-mode (hook) feed whose alert was not live yet on arrival was never looked at
+ * again (tick() only re-checks feeds already live, and nobody polls a hook feed), so the hook said
+ * "raised 1" and no screen ever showed it. And a <sent> a few seconds ahead of our clock (the
+ * sender's clock running fast) counted as "not yet".
+ */
+test('regression-2: a scheduled alert on a push feed goes up at its <effective> time; a fast sender clock shows at once', async () => {
+  const parse = require('../lib/cap/parse');
+  NOW = Date.parse('2026-11-01T12:00:00Z') / 1000;
+  const iso = (s) => new Date(s * 1000).toISOString();
+  const doc = ({ id, sent, effective = '', expires = '' }) => `<alert xmlns="urn:oasis:names:tc:emergency:cap:1.2"><identifier>${id}</identifier><sender>hook@x.test</sender>
+  <sent>${sent}</sent><status>Actual</status><msgType>Alert</msgType><scope>Public</scope>
+  <info><event>Lockdown</event><urgency>Immediate</urgency><severity>Extreme</severity><certainty>Observed</certainty>${effective ? `<effective>${effective}</effective>` : ''}${expires ? `<expires>${expires}</expires>` : ''}
+  <headline>Lockdown</headline></info></alert>`;
+  const r = await api('POST', '/api/cap-feeds', { name: 'Hook feed', url: 'https://example.org/hook-feed', min_severity: 'Minor', scopes: [{ scope_kind: 'device', scope_id: D_OUT }] });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  db.prepare("UPDATE cap_feeds SET source = 'hook' WHERE id = ?").run(r.body.id);
+  const feed = () => db.prepare('SELECT * FROM cap_feeds WHERE id = ?').get(r.body.id);
+  const push = (xml) => { feeds.applyPush(db, feed(), parse.parseFeed(xml).alerts, NOW); feeds.refresh(db, r.body.id); };
+  assert.deepEqual(shows(D_OUT), ['own.png']);
+
+  // A sender 20 s fast: <sent> in our future, no later <effective>. That is the clock, not a plan.
+  assert.equal(feeds.isLive({ status: 'Actual', msgType: 'Alert', sent: iso(NOW + 20) }, NOW), true);
+  push(doc({ id: 'fast-1', sent: iso(NOW + 20), expires: iso(NOW + 3600) }));
+  assert.deepEqual(shows(D_OUT), ['CARD'], 'shown at once');
+  feeds.endPushed(db, feed(), null, NOW); feeds.refresh(db, r.body.id);
+  assert.deepEqual(shows(D_OUT), ['own.png']);
+
+  // A real schedule: <effective> 60 s after <sent>. Not shown yet; the tick puts it up on time.
+  push(doc({ id: 'sched-1', sent: iso(NOW), effective: iso(NOW + 60), expires: iso(NOW + 600) }));
+  assert.deepEqual(shows(D_OUT), ['own.png'], 'not before its effective time');
+  NOW += 30; feeds.tick(db);
+  assert.deepEqual(shows(D_OUT), ['own.png'], 'still waiting');
+  NOW += 45; feeds.tick(db);
+  assert.deepEqual(shows(D_OUT), ['CARD'], 'up once the effective time has passed, with nobody polling');
+  NOW += 600; feeds.tick(db);
+  assert.deepEqual(shows(D_OUT), ['own.png'], 'and it still expires on schedule');
+  await api('DELETE', `/api/cap-feeds/${r.body.id}`);
 });

@@ -19,6 +19,7 @@
  */
 
 const express = require('express');
+const { codeField } = require('../lib/api-errors');
 const router = express.Router();
 // Abuse backstop (lib/backstop-limiter.js): already counted app-wide; here so this router is never unguarded.
 router.use(require('../lib/backstop-limiter'));
@@ -234,7 +235,7 @@ router.post('/starter', async (req, res) => {
     description, brand,
     ask: (system, user) => privateAi.chatJson({ workspaceId: req.workspaceId, system, user, temperature: 0.4 }),
   });
-  if (out.error) return res.status(out.status || 400).json({ error: out.error, code: out.code || null });
+  if (out.error) return res.status(out.status || 400).json({ error: out.error, ...codeField(out.code) });
   auditFromReq(req, 'ai:starter_set', { workspace_id: req.workspaceId, count: out.proposals.length, retried: !!out.retried, templates: out.proposals.map((p) => p.template) });
   res.json({ proposals: out.proposals, retried: !!out.retried, private: privateAi.status(req.workspaceId).private });
 });
@@ -283,7 +284,7 @@ router.post('/translate', async (req, res) => {
   for (const lang of langs) {
     const r = await tr.translateStrings({ sources, lang, ask });
     if (r.error) {
-      if (!results.length) return res.status(r.status || 400).json({ error: r.error, code: r.code || null });
+      if (!results.length) return res.status(r.status || 400).json({ error: r.error, ...codeField(r.code) });
       results.push({ lang, error: r.error });
       continue;
     }
@@ -351,7 +352,7 @@ router.get('/screens', (req, res) => {
     languages: langs,
     screens: devices.map((d) => {
       const pref = tr.screenLanguage(db, d.id, req.workspaceId);
-      return { id: d.id, name: d.name, mode: pref ? pref.mode : 'original', langs: pref ? pref.langs : [] };
+      return { id: d.id, name: d.name, mode: pref ? pref.mode : 'original', langs: pref ? pref.langs : [], ...headOfficeOf(d.id) };
     }),
   });
 });
@@ -367,7 +368,17 @@ router.put('/screens/:deviceId', (req, res) => {
   const pref = tr.setScreenLanguage(db, { deviceId: dev.id, workspaceId: req.workspaceId, mode, langs: mode === 'fixed' ? langs.slice(0, 1) : langs });
   auditFromReq(req, 'ai:screen_language', { workspace_id: req.workspaceId, device_id: dev.id, mode, langs: pref ? pref.langs : [] });
   pushScreens(req, [dev.id]);
-  res.json({ id: dev.id, mode: pref ? pref.mode : 'original', langs: pref ? pref.langs : [] });
+  res.json({ id: dev.id, mode: pref ? pref.mode : 'original', langs: pref ? pref.langs : [], ...headOfficeOf(dev.id) });
 });
+
+/*
+ * QA pass 6: a screen head office's playlist plays on plays it as head office published it (local
+ * slot content included, ws/deviceSocket.js), so its language setting does not change what it shows
+ * while that lasts. The screens list says so, so the setting is not accepted without a hint.
+ */
+function headOfficeOf(deviceId) {
+  const m = require('../lib/corporate/resolve').mandateFor(db, deviceId);
+  return m ? { head_office: true } : {};
+}
 
 module.exports = router;

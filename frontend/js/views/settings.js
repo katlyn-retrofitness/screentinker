@@ -1,13 +1,15 @@
 import { api } from '../api.js';
-import { saveAccountPref } from '../lib/account-prefs.js';
 import { SPONSOR_URL } from '../components/plan-nudges.js';
 import { mountCanvaSettings } from '../components/canva-settings.js';
 import * as whatsNew from '../components/whats-new.js';
 import { showToast } from '../components/toast.js';
-import { getLanguage, setLanguage, getAvailableLanguages, t } from '../i18n.js';
+import { getLanguage, getAvailableLanguages, t } from '../i18n.js';
+import { confirmDialog, promptDialog, alertDialog } from '../components/library/dialog.js';
 import { esc, isPlatformAdmin, inManagerApp, showOrgOverview } from '../utils.js';
+import { settingsAccountOnly } from '../lib/hidden-pages.js';
 import { passkeysSupported, suggestedPasskeyName } from '../lib/passkeys.js';
 import { addPasskey, unavailableMessage } from '../components/passkey-setup.js';
+import { signOutToSignIn } from '../components/delete-account.js';
 import { resetBranding, applyAccent } from '../branding.js';
 import { mountCorporateSettings } from '../components/corporate-settings.js';
 import { mountStorageSettings } from '../components/storage-settings.js';
@@ -24,6 +26,7 @@ import { mountDeleteAccountCard } from '../components/delete-account.js';
 import { mountEmailChange } from '../components/email-change.js';
 import { mountLeaveOrganizations } from '../components/leave-organization.js';
 import { mountThemePicker } from '../components/theme-picker.js';
+import { bindLanguagePicker, applyLanguage, refocusAfterRedraw } from '../components/language-menu.js';
 
 export async function render(container) {
   const serverUrl = `${window.location.protocol}//${window.location.host}`;
@@ -41,6 +44,10 @@ export async function render(container) {
   // Branding belongs to the workspace: the server lets its admins save it (routes/white-label.js,
   // requireWorkspaceAdmin). The section used to sit inside the platform-admin block, so on hosted
   // an Enterprise customer's own admins never saw it and only the platform team could brand them.
+  // QA pass 5: moving ONE workspace. Its admins (and the organization's) can export all of it,
+  // whoever created each item; the server checks the same rule (GET /api/status/export?scope=workspace).
+  const canExportWorkspace = !!user.current_workspace_id
+    && (user.current_org_role === 'org_owner' || user.current_org_role === 'org_admin' || user.current_workspace_role === 'workspace_admin');
   const canBrandWorkspace = isSuperAdmin || (!!user.current_workspace_id
     && (user.current_org_role === 'org_owner' || user.current_org_role === 'org_admin' || user.current_workspace_role === 'workspace_admin'));
   // The opt-out is self-hosted only (the server refuses it on hosted). A hosted org that turned it off
@@ -54,22 +61,34 @@ export async function render(container) {
   let appVersion = '';
   try { appVersion = ((await fetch('/api/version').then(r => r.json())).version) || ''; } catch { /* leave blank on failure */ }
 
-  container.innerHTML = `
+  // QA pass 3 (journey-2): a member group that hides Settings hides the workspace part only. The
+  // personal sections (data-personal) stay: password, two-factor, passkeys, sessions, language.
+  const accountOnly = settingsAccountOnly(user);
+  // On a wrapper, not on the shared #app container: a second route() can run cleanup() between two
+  // renders of this page, and the class must belong to the render that drew the sections.
+  container.innerHTML = `<div class="${accountOnly ? 'settings-account-only' : 'settings-page'}">
     <div class="page-header">
       <div>
         <h1>${t('settings.title')} <span class="help-tip" data-tip="${t('settings.help_tip')}">?</span></h1>
-        <div class="subtitle">${t('settings.subtitle')}</div>
+        <div class="subtitle">${accountOnly ? esc(t('settings.account_only_subtitle')) : t('settings.subtitle')}</div>
       </div>
     </div>
 
     <!-- How the dashboard looks (components/theme-picker.js). First, because it is the setting people
          look for on their first visit here. -->
-    <div class="settings-section" id="appearanceCard">
+    <div class="settings-section" id="appearanceCard" data-personal>
       <h3>${t('appearance.title')}</h3>
       <p style="font-size:13px;color:var(--text-secondary);margin-bottom:12px">${t('appearance.intro')}</p>
       <div id="appearanceBody"></div>
     </div>
-    <div class="settings-section">
+    <!-- QA pass 3 (journey-f3): the language used to be the 45th section, ~13,000 px down. -->
+    <div class="settings-section" id="languageCard" data-personal>
+      <h3>${t('settings.language')}</h3>
+      <select id="langSelect" class="input" style="width:200px;background:var(--bg-input)" aria-label="${esc(t('settings.language'))}">
+        ${getAvailableLanguages().map(l => `<option value="${l.code}" ${l.code === getLanguage() ? 'selected' : ''}>${l.name}</option>`).join('')}
+      </select>
+    </div>
+    <div class="settings-section" id="accountCard" data-personal>
       <h3>${t('settings.account')}</h3>
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px">
         <div class="form-group"><label>${t('auth.email')}</label><input type="email" class="input" value="${esc(user.email || '')}" disabled><div id="emailChangeBody"></div></div>
@@ -281,6 +300,10 @@ export async function render(container) {
       <div id="tokenSecretBox" style="display:none"></div>
       <div id="tokenList"><p style="color:var(--text-muted);font-size:13px">${t('settings.loading_users')}</p></div>
       <div id="tokenEditPanel" style="display:none"></div>
+      ${canManageOrgSecurity && user.current_organization?.id ? `
+      <h4 style="font-size:14px;margin:24px 0 4px">${esc(t('apitoken.org_title'))}</h4>
+      <p style="color:var(--text-muted);font-size:12px;margin-bottom:8px">${esc(t('apitoken.org_desc'))}</p>
+      <div id="orgTokenList"><p style="color:var(--text-muted);font-size:13px">${esc(t('common.loading'))}</p></div>` : ''}
     </div>
 
     ${canManageOrgSecurity ? `
@@ -386,7 +409,7 @@ export async function render(container) {
         </div>
         <div id="supportTokenResult" style="display:none">
           <p style="font-size:12px;color:var(--text-muted);margin:0 0 6px">${t('support.issue_result')}</p>
-          <textarea id="supportTokenOutput" class="input" readonly rows="3" style="width:100%;font-family:monospace;font-size:11px" onclick="this.select()"></textarea>
+          <textarea id="supportTokenOutput" class="input" readonly rows="3" style="width:100%;font-family:monospace;font-size:11px"></textarea>
         </div>
       </div>
     </div>
@@ -452,9 +475,10 @@ export async function render(container) {
       </div>
     </div>
 
-    <div class="settings-section">
+    <div class="settings-section" data-personal>
       <h3>${t('settings.your_data')}</h3>
       <p style="font-size:13px;color:var(--text-secondary);margin-bottom:12px">${t('settings.your_data_desc')}</p>
+      ${canExportWorkspace ? `<p style="font-size:13px;color:var(--text-secondary);margin-bottom:12px">${esc(t('settings.export_workspace_desc', { name: user.current_workspace?.name || '' }))}</p>` : ''}
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
         <button class="btn btn-secondary btn-sm" id="exportDataBtn">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -462,6 +486,12 @@ export async function render(container) {
           </svg>
           ${t('settings.export_my_data')}
         </button>
+        ${canExportWorkspace ? `<button class="btn btn-secondary btn-sm" id="exportWorkspaceBtn" title="${esc(t('settings.export_workspace_hint'))}">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
+          </svg>
+          ${t('settings.export_workspace')}
+        </button>` : ''}
         <label style="display:flex;align-items:center;gap:4px;font-size:12px;color:var(--text-secondary);cursor:pointer">
           <input type="checkbox" id="exportIncludeFiles"> ${t('settings.include_media_zip')}
         </label>
@@ -484,13 +514,13 @@ export async function render(container) {
     <!-- Self-service account deletion (components/delete-account.js). The public /delete-account page
          links here as #/settings?section=delete-account. -->
     <!-- Leaving an organization, or (its owner) handing it over and leaving (components/leave-organization.js). -->
-    <div class="settings-section" id="leaveOrganizationsCard">
+    <div class="settings-section" id="leaveOrganizationsCard" data-personal>
       <h3>${t('org_leave.title')}</h3>
       <p style="font-size:13px;color:var(--text-secondary);margin-bottom:8px">${esc(t('orgov.what_is_org'))}</p>
       ${showOrgOverview(user) ? `<p style="font-size:13px;margin-bottom:12px"><a href="#/organizations">${esc(t('orgov.see_all'))}</a></p>` : ''}
       <div id="leaveOrganizationsBody"></div>
     </div>
-    <div class="settings-section" id="deleteAccountCard">
+    <div class="settings-section" id="deleteAccountCard" data-personal>
       <h3>${esc(t('account_delete.title'))}</h3>
       <div id="deleteAccountBody"></div>
     </div>
@@ -502,14 +532,7 @@ export async function render(container) {
       <div id="aiCreditsBody"><p style="color:var(--text-muted);font-size:13px">${esc(t('common.loading'))}</p></div>
     </div>
 
-    <div class="settings-section">
-      <h3>${t('settings.language')}</h3>
-      <select id="langSelect" class="input" style="width:200px;background:var(--bg-input)">
-        ${getAvailableLanguages().map(l => `<option value="${l.code}" ${l.code === getLanguage() ? 'selected' : ''}>${l.name}</option>`).join('')}
-      </select>
-    </div>
-
-    <div class="settings-section">
+    <div class="settings-section" data-personal>
       <h3>${t('settings.about')}</h3>
       <div style="color:var(--text-secondary);font-size:13px">
         <p><strong id="aboutBrandName">${esc(window.__ST_BRAND_NAME || 'ScreenTinker')}</strong>${appVersion ? ` v${esc(appVersion)}` : ''}</p>
@@ -527,7 +550,7 @@ export async function render(container) {
         </p>
       </div>
     </div>
-  `;
+  </div>`;
 
   // What's new, in the place someone goes looking for it. Every version, not just the current
   // one, so an install catching up across several upgrades can read the lot.
@@ -642,6 +665,7 @@ export async function render(container) {
   });
 
   // Issuer side (only rendered when the server holds the signing key).
+  document.getElementById('supportTokenOutput')?.addEventListener('click', (e) => e.currentTarget.select());
   document.getElementById('generateSupportBtn')?.addEventListener('click', async () => {
     const request_code = document.getElementById('supportRequestCode').value.trim();
     const org = document.getElementById('supportOrg').value.trim() || 'Customer';
@@ -672,6 +696,16 @@ export async function render(container) {
     try {
       const { ticket } = await api.post('/status/export-ticket', {});
       window.location.href = `/api/status/export?ticket=${encodeURIComponent(ticket)}${includeFiles ? '&include_files=true' : ''}`;
+    } catch (err) {
+      showToast(err.message || String(err), 'error');
+    }
+  });
+
+  document.getElementById('exportWorkspaceBtn')?.addEventListener('click', async () => {
+    const includeFiles = document.getElementById('exportIncludeFiles')?.checked;
+    try {
+      const { ticket } = await api.post('/status/export-ticket', {});
+      window.location.href = `/api/status/export?scope=workspace&ticket=${encodeURIComponent(ticket)}${includeFiles ? '&include_files=true' : ''}`;
     } catch (err) {
       showToast(err.message || String(err), 'error');
     }
@@ -742,12 +776,15 @@ export async function render(container) {
             const imported = Object.entries(result.stats).filter(([k,v]) => v > 0 && k !== 'files_restored').map(([k,v]) => `${v} ${k}`).join(', ');
             statusEl.style.color = 'var(--success)';
             let html = t('settings.import.complete', { imported });
+            // QA verify-2: imported screens wait for a player. There is no code to type on a player
+            // (every player makes its own); a new player takes one's place from Add screen.
             if (result.device_pairings?.length) {
-              html += `<br><br><strong>${t('settings.import.pairing_codes_title')}</strong><br><table style="margin-top:8px;font-size:12px;border-collapse:collapse">` +
-                result.device_pairings.map(d => `<tr><td style="padding:4px 12px 4px 0">${esc(d.name)}</td><td style="font-family:monospace;font-weight:700;font-size:14px;letter-spacing:2px">${d.pairing_code}</td></tr>`).join('') +
-                `</table><br>${t('settings.import.pairing_codes_hint')}`;
+              html += `<br><br><strong>${esc(t('settings.import.pairing_codes_title'))}</strong><ul style="margin:8px 0;font-size:12px">` +
+                result.device_pairings.map(d => `<li>${esc(d.name)}</li>`).join('') +
+                `</ul>${esc(t('settings.import.pairing_codes_hint'))}`;
             }
-            html += `<br><br>${(result.notes || []).map(n => '&bull; ' + n).join('<br>')}`;
+            // The notes quote the file (schedule titles), so they are text.
+            html += `<br><br>${(result.notes || []).map(n => '&bull; ' + esc(n)).join('<br>')}`;
             statusEl.innerHTML = html;
             showToast(t('settings.toast.import_success'), 'success');
           } else {
@@ -766,12 +803,11 @@ export async function render(container) {
     }
   });
 
-  document.getElementById('langSelect')?.addEventListener('change', (e) => {
-    // setLanguage dispatches hashchange so the router re-renders the current
-    // view (including this settings page) with new strings — no refresh needed.
-    setLanguage(e.target.value);
-    saveAccountPref('language', getLanguage());
-  });
+  // setLanguage dispatches hashchange so the router re-renders the current view (including this
+  // settings page) with new strings, no refresh needed. A mouse pick applies at once; the keyboard
+  // applies on Enter or on leaving the select (ui4-5), and focus comes back to the new select.
+  const langSelect = document.getElementById('langSelect');
+  if (langSelect) bindLanguagePicker(langSelect, (lang) => { refocusAfterRedraw('langSelect'); applyLanguage(lang); }, { applyOnBlur: true });
 
   // API Tokens — available to every user (manages their own, workspace-scoped).
   const fmtTokenDate = (ts) => {
@@ -785,6 +821,50 @@ export async function render(container) {
     full: t('apitoken.scope_full'),
     agency: t('apitoken.scope_agency'),
   }[s] || s);
+
+  /*
+   * fresh7-1: every API token of the organization's workspaces, for its owner and admins. A token is
+   * listed above only to its creator, so one made by someone who has left was invisible here.
+   * Read and revoke only (routes/org-ownership.js GET/DELETE /api/organizations/:id/tokens).
+   */
+  async function loadOrgTokens() {
+    const el = document.getElementById('orgTokenList');
+    const orgIdForTokens = user.current_organization?.id;
+    if (!el || !orgIdForTokens) return;
+    let r;
+    try { r = await api.getOrgTokens(orgIdForTokens); } catch (err) { el.innerHTML = `<p style="color:var(--text-muted);font-size:13px">${esc(err.message)}</p>`; return; }
+    const toks = (r && r.tokens) || [];
+    if (!toks.length) { el.innerHTML = `<p style="color:var(--text-muted);font-size:13px">${esc(t('apitoken.org_none'))}</p>`; return; }
+    const statusText = (s) => ({ active: t('apitoken.status_active'), stopped: t('apitoken.status_stopped'), revoked: t('apitoken.revoked') }[s] || s);
+    el.innerHTML = `
+      <div class="table-wrap">
+      <table style="width:100%;border-collapse:collapse;font-size:13px;min-width:640px">
+        <thead><tr style="border-bottom:1px solid var(--border);text-align:left">
+          ${['col_token', 'col_name', 'col_workspace', 'col_created_by', 'col_last_used', 'col_status'].map((k) => `<th style="padding:8px 12px;color:var(--text-muted);font-weight:500">${esc(t('apitoken.' + k))}</th>`).join('')}
+          <th></th></tr></thead>
+        <tbody>
+          ${toks.map((tok) => `
+            <tr style="border-bottom:1px solid var(--border)${tok.status === 'revoked' ? ';opacity:0.55' : ''}">
+              <td style="padding:10px 12px;font-family:monospace">${esc(tok.prefix || '')}&hellip;</td>
+              <td style="padding:10px 12px">${esc(tok.name || '')}<div style="font-size:11px;color:var(--text-muted)">${esc(scopeLabel(tok.scope))}</div></td>
+              <td style="padding:10px 12px">${esc(tok.workspace?.name || '')}</td>
+              <td style="padding:10px 12px">${esc(tok.created_by ? (tok.created_by.name || tok.created_by.email) : t('apitoken.creator_gone'))}</td>
+              <td style="padding:10px 12px">${tok.last_used_at ? esc(fmtTokenDate(tok.last_used_at)) : esc(t('apitoken.never'))}</td>
+              <td style="padding:10px 12px${tok.status === 'stopped' ? ';color:var(--danger)' : ''}" ${tok.status === 'stopped' ? `title="${esc(t('apitoken.status_stopped_hint'))}"` : ''}>${esc(statusText(tok.status))}</td>
+              <td style="padding:10px 12px;text-align:right">${tok.status === 'revoked' ? '' : `<button class="btn btn-secondary btn-sm org-revoke-token-btn" data-id="${esc(String(tok.id))}">${esc(t('apitoken.revoke'))}</button>`}</td>
+            </tr>`).join('')}
+        </tbody>
+      </table>
+      </div>`;
+    el.querySelectorAll('.org-revoke-token-btn').forEach((btn) => btn.addEventListener('click', async () => {
+      if (!(await confirmDialog({ message: t('apitoken.org_revoke_confirm'), danger: true }))) return;
+      try {
+        await api.revokeOrgToken(orgIdForTokens, btn.dataset.id);
+        showToast(t('apitoken.revoked_toast'), 'success');
+        loadOrgTokens(); loadTokens();
+      } catch (err) { showToast(err.message, 'error'); }
+    }));
+  }
 
   async function loadTokens() {
     const el = document.getElementById('tokenList');
@@ -832,7 +912,7 @@ export async function render(container) {
 
     el.querySelectorAll('.revoke-token-btn').forEach(btn => {
       btn.addEventListener('click', async () => {
-        if (!confirm(t('apitoken.revoke_confirm'))) return;
+        if (!(await confirmDialog({ message: t('apitoken.revoke_confirm'), danger: true }))) return;
         try {
           await api.revokeToken(btn.dataset.id);
           showToast(t('apitoken.revoked_toast'), 'success');
@@ -1043,7 +1123,10 @@ export async function render(container) {
           await api.ssoUnlink(pw);
           showToast(t('settings.signin_unlinked_toast'), 'success');
           loadSsoLink();
-        } catch (e) { showToast(e.message, 'error'); }
+        } catch (e) {
+          if (e.code === 'reauth_recent_sign_in_required') return showSignInAgain(document.getElementById('unlinkForm'), e);
+          showToast(e.message, 'error');
+        }
       };
       return;
     }
@@ -1063,7 +1146,7 @@ export async function render(container) {
         const slug = btn.dataset.linkSlug;
         const name = providers.find((p) => p.slug === slug)?.name || slug;
         // Deliberately blunt: the password is destroyed, and that is the part people miss.
-        if (!window.confirm(t('settings.signin_link_warning', { provider: name }))) return;
+        if (!(await confirmDialog({ message: t('settings.signin_link_warning', { provider: name }), danger: true }))) return;
         /*
          * Fetch the authorize URL, then navigate to it. NOT location.href straight at the start
          * route: the session is a bearer token in localStorage, so a top-level navigation arrives
@@ -1075,6 +1158,20 @@ export async function render(container) {
         } catch (e) { showToast(e.message, 'error'); }
       };
     });
+  }
+
+  // A recent sign-in is needed (the server said so): its message, and a button that signs in again.
+  function showSignInAgain(where, err) {
+    if (!where) { showToast(err.message, 'error'); return; }
+    where.querySelector('[data-signin-again]')?.remove();
+    const box = document.createElement('div');
+    box.setAttribute('data-signin-again', '');
+    box.style.cssText = 'margin-top:10px';
+    const minutes = Math.round(((err.body && err.body.window_seconds) || 600) / 60);
+    box.innerHTML = `<p role="alert" style="font-size:12px;color:var(--text-secondary);margin-bottom:6px">${esc(t('settings.reauth_needed', { minutes }))}</p>
+      <button type="button" class="btn btn-secondary btn-sm">${esc(t('account_delete.reauth_button'))}</button>`;
+    box.querySelector('button').addEventListener('click', () => signOutToSignIn(err.body && err.body.sso_start));
+    where.appendChild(box);
   }
 
   async function load2FA() {
@@ -1107,9 +1204,35 @@ export async function render(container) {
       document.getElementById('enable2faBtn').addEventListener('click', startEnroll);
     }
 
-    async function startEnroll() {
+    // Turning it on asks for presence first (server checkPresence), as adding a passkey does: the
+    // current password, or for an account with no password here, a recent sign-in.
+    function startEnroll() {
+      if (!(status.reauth && status.reauth.method === 'password')) return runSetup();
+      paint(`
+        <p style="${muted};margin-bottom:8px">${esc(t('settings.2fa_reauth_prompt'))}</p>
+        <div class="form-group" style="max-width:320px"><label>${esc(t('settings.current_password'))}</label><input type="password" id="enroll2faPassword" class="input" autocomplete="current-password"></div>
+        <div style="display:flex;gap:8px">
+          <button class="btn btn-primary btn-sm" id="enroll2faContinue">${esc(t('settings.2fa_continue'))}</button>
+          <button class="btn btn-secondary btn-sm" id="enroll2faCancel">${t('settings.2fa_cancel')}</button>
+        </div>`);
+      const pwEl = document.getElementById('enroll2faPassword');
+      pwEl.focus();
+      const go = () => {
+        if (!pwEl.value) { showToast(t('passkey.password_required'), 'error'); return; }
+        runSetup(pwEl.value);
+      };
+      document.getElementById('enroll2faContinue').addEventListener('click', go);
+      pwEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+      document.getElementById('enroll2faCancel').addEventListener('click', load2FA);
+    }
+
+    async function runSetup(password) {
       let data;
-      try { data = await api.totpSetup(); } catch (e) { showToast(e.message, 'error'); return; }
+      try { data = await api.totpSetup(password); } catch (e) {
+        if (e.code === 'reauth_recent_sign_in_required') { showDisabled(); showSignInAgain(block, e); return; }
+        showToast(e.message, 'error');
+        return;
+      }
       const qr = data.qr_data_url
         ? `<img src="${data.qr_data_url}" alt="TOTP QR" width="200" height="200" style="border-radius:8px;background:#fff;padding:6px">`
         : `<p style="${muted}">${t('settings.2fa_setup_manual')}</p>`;
@@ -1308,13 +1431,13 @@ export async function render(container) {
       const id = row.dataset.id;
       const current = (st.passkeys.find((p) => p.id === id) || {}).name || '';
       row.querySelector('[data-pk-rename]').addEventListener('click', async () => {
-        const name = window.prompt(t('passkey.rename_prompt'), current);
+        const name = await promptDialog({ label: t('passkey.rename_prompt'), value: current });
         if (name == null || !name.trim()) return;
         try { await api.passkeyRename(id, name.trim()); loadPasskeys(); }
         catch (err) { showToast(err.message, 'error'); }
       });
       row.querySelector('[data-pk-remove]').addEventListener('click', async () => {
-        if (!window.confirm(t('passkey.remove_confirm', { name: current }))) return;
+        if (!(await confirmDialog({ message: t('passkey.remove_confirm', { name: current }), danger: true }))) return;
         try {
           await api.passkeyDelete(id);
           showToast(t('passkey.removed_toast'), 'success');
@@ -1325,6 +1448,7 @@ export async function render(container) {
   }
 
   loadTokens();
+  loadOrgTokens();
   load2FA();
   loadPasskeys();
   loadSsoLink();
@@ -1630,7 +1754,7 @@ export async function render(container) {
       if (enableBtn) enableBtn.addEventListener('click', async () => {
         // Confirmed, because it removes the only way in for everyone at these domains, and the way
         // back needs the operator rather than this button.
-        if (!window.confirm(t('sso.only_confirm'))) return;
+        if (!(await confirmDialog({ message: t('sso.only_confirm'), danger: true }))) return;
         const r = await post(`/api/organizations/${orgId}/sso-only`);
         if (r) {
           showToast(t('sso.only_on'), 'success');
@@ -1641,7 +1765,7 @@ export async function render(container) {
            */
           const stranded = r.stranded_members || [];
           if (stranded.length) {
-            window.alert(t('sso.only_stranded', { list: stranded.join('\n') }));
+            await alertDialog({ message: t('sso.only_stranded', { list: stranded.join('\n') }) });
           }
           await loadSso();
         }
@@ -1649,7 +1773,10 @@ export async function render(container) {
 
       const reqBtn = box.querySelector('#ssoOnlyRequest');
       if (reqBtn) reqBtn.addEventListener('click', async () => {
-        const reason = window.prompt(t('sso.only_reason_prompt')) || '';
+        // Cancel (null) abandons the request; an empty reason is still allowed.
+        const answer = await promptDialog({ label: t('sso.only_reason_prompt') });
+        if (answer === null) return;
+        const reason = answer;
         const r = await post(`/api/organizations/${orgId}/sso-only/removal-request`, { reason });
         if (r) { showToast(t('sso.only_requested'), 'success'); await loadSso(); }
       });
@@ -1875,7 +2002,7 @@ export async function render(container) {
     });
     listEl.querySelectorAll('[data-sso-delete]').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        if (!confirm(t('sso.confirm_delete'))) return;
+        if (!(await confirmDialog({ message: t('sso.confirm_delete'), danger: true }))) return;
         await ssoRequest('DELETE', `/${btn.dataset.ssoDelete}`);
       });
     });
@@ -2040,19 +2167,20 @@ export async function render(container) {
           <h4 style="font-size:14px;margin-bottom:8px">${t('apitoken.secret_title')}</h4>
           <p style="color:var(--danger);font-size:12px;margin-bottom:12px"><strong>${t('apitoken.secret_warning')}</strong></p>
           <div style="display:flex;gap:8px;align-items:center">
-            <input type="text" class="input" readonly value="${esc(r.token)}" style="font-family:monospace;flex:1" onclick="this.select()">
+            <input type="text" class="input" readonly value="${esc(r.token)}" style="font-family:monospace;flex:1" data-select-on-click>
             <button class="btn btn-secondary btn-sm" id="copyTokenBtn">${t('apitoken.copy')}</button>
           </div>
           ${scope === 'agency' ? `
           <div style="margin-top:12px;border-top:1px solid var(--border);padding-top:12px">
             <label style="font-size:12px;color:var(--text-muted)">${t('apitoken.portal_url_label')}</label>
-            <input type="text" class="input" readonly value="${esc(portalUrl)}" style="width:100%;margin-top:4px" onclick="this.select()">
+            <input type="text" class="input" readonly value="${esc(portalUrl)}" style="width:100%;margin-top:4px" data-select-on-click>
             <label style="font-size:12px;color:var(--text-muted);display:block;margin-top:10px">${t('apitoken.invite_label')}</label>
-            <textarea class="input" readonly rows="2" style="width:100%;margin-top:4px;font-size:13px;font-family:inherit" onclick="this.select()">${esc(inviteText)}</textarea>
+            <textarea class="input" readonly rows="2" style="width:100%;margin-top:4px;font-size:13px;font-family:inherit" data-select-on-click>${esc(inviteText)}</textarea>
             <button class="btn btn-secondary btn-sm" id="copyInviteBtn" style="margin-top:8px">${t('apitoken.copy_invite')}</button>
           </div>` : ''}
         </div>
       `;
+      box.querySelectorAll('[data-select-on-click]').forEach((el) => el.addEventListener('click', () => el.select()));
       document.getElementById('copyTokenBtn')?.addEventListener('click', async () => {
         try {
           await navigator.clipboard.writeText(r.token);

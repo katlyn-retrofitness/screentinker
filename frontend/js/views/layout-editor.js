@@ -1,5 +1,6 @@
 import { api, assertLocalCallAllowed } from '../api.js';
 import { showToast } from '../components/toast.js';
+import { confirmDialog, promptDialog, openDialog } from '../components/library/dialog.js';
 import { t, tn } from '../i18n.js';
 import { esc, canWrite, readOnlyNote } from '../utils.js';
 import { renderApprovalBar } from '../components/approval-actions.js';
@@ -53,7 +54,7 @@ async function renderList(container) {
   `;
 
   document.getElementById('newLayoutBtn').onclick = async () => {
-    const name = prompt(t('layout.prompt_name'));
+    const name = await promptDialog({ label: t('layout.prompt_name') });
     if (!name) return;
     const layout = await API('/layouts', { method: 'POST', body: JSON.stringify({ name, zones: [{ name: t('layout.default_zone_name'), x_percent: 0, y_percent: 0, width_percent: 100, height_percent: 100 }] }) });
     window.location.hash = `#/layout/${layout.id}`;
@@ -83,7 +84,7 @@ async function renderList(container) {
       btn.onclick = async (e) => {
         e.stopPropagation();
         const name = btn.dataset.layoutName;
-        if (!confirm(t('layout.confirm_delete', { name }))) return;
+        if (!(await confirmDialog({ message: t('layout.confirm_delete', { name }), danger: true }))) return;
         try {
           await API(`/layouts/${btn.dataset.deleteLayout}`, { method: 'DELETE' });
           showToast(t('layout.toast.deleted'));
@@ -193,6 +194,8 @@ async function renderEditor(container, layoutId, wallId = null) {
       </div>
     </div>
     <div id="layoutApprovalBar" style="margin:-8px 0 12px"></div>
+    <!-- QA pass 3 (journey-f9): after a Save, what to do with the layout (filled in by showNextStep). -->
+    <div id="layoutNextStep" hidden></div>
     ${wallId ? '' : `
     <!-- 3.0: orientation versions (docs/layouts-and-campaigns.md). Same zones, own geometry; a
          screen gets the version for its shape, or the landscape one when the layout has none. -->
@@ -206,8 +209,8 @@ async function renderEditor(container, layoutId, wallId = null) {
       <button class="btn btn-secondary btn-sm" id="variantRemoveBtn" style="display:none;color:var(--danger)">${esc(t('layoutvar.remove'))}</button>
       <span id="variantHint" style="font-size:12px;color:var(--text-muted)"></span>
     </div>`}
-    <div style="display:flex;gap:20px">
-      <div style="flex:1">
+    <div class="editor-split" style="display:flex;gap:20px">
+      <div style="flex:1;min-width:0">
         <div id="canvasWrap" style="position:relative;background:var(--bg-primary);border:1px solid var(--border);border-radius:var(--radius-lg);overflow:hidden">
           <!-- Canvas mirrors THIS layout's shape, not a fixed 16:9. It was hardcoded to 56.25%
                (the padding-ratio trick for 16:9), so authoring a portrait layout meant dragging
@@ -216,7 +219,7 @@ async function renderEditor(container, layoutId, wallId = null) {
           </div>
         </div>
       </div>
-      <div style="width:280px">
+      <div class="editor-side" style="width:280px">
         <h3 style="font-size:14px;margin-bottom:12px">${t('layout.zones')}</h3>
         <div id="zoneList"></div>
         <div id="zoneProperties" style="margin-top:16px;display:none">
@@ -333,8 +336,8 @@ async function renderEditor(container, layoutId, wallId = null) {
       showToast(t('layoutvar.created'), 'info');
     } catch (err) { showToast(err.message, 'error'); }
   });
-  document.getElementById('variantRemoveBtn')?.addEventListener('click', () => {
-    if (!confirm(t('layoutvar.remove_confirm'))) return;
+  document.getElementById('variantRemoveBtn')?.addEventListener('click', async () => {
+    if (!(await confirmDialog({ message: t('layoutvar.remove_confirm'), danger: true }))) return;
     zones.forEach((z) => { if (z.variants) delete z.variants[variantMode]; });
     removedVariants.add(variantMode);
     loadMode(variantMode);
@@ -571,6 +574,7 @@ async function renderEditor(container, layoutId, wallId = null) {
       initBase();
       loadMode(variantMode);
       showToast(updated.pending_review ? t('review.toast.saved_as_draft') : t('layout.toast.saved'), 'success');
+      if (!wallId) showNextStep(document.getElementById('layoutNextStep'), layout);
       renderApprovalBar(document.getElementById('layoutApprovalBar'), { type: 'layout', id: layoutId, name: layout.name, onChanged: () => renderEditor(container, layoutId, wallId) });
       renderZones();
       updateProperties();
@@ -598,3 +602,30 @@ async function renderEditor(container, layoutId, wallId = null) {
 }
 
 export function cleanup() {}
+
+/*
+ * QA pass 3 (journey-f9): a saved layout does nothing until a screen uses it, and nothing said so.
+ * A line under the toolbar with the steps, and "Use on a screen" listing the screens to open.
+ */
+function showNextStep(host, layout) {
+  if (!host) return;
+  host.hidden = false;
+  host.className = 'corp-notice';
+  host.style.cssText = 'margin:-4px 0 12px;display:flex;gap:12px;align-items:center;flex-wrap:wrap';
+  const name = layout && layout.name ? layout.name : '';
+  host.innerHTML = `<span style="flex:1;min-width:240px">${esc(t('layout.next_step', { name }))}</span>
+    <button type="button" class="btn btn-secondary btn-sm" data-use-on-screen>${esc(t('layout.use_on_screen'))}</button>`;
+  host.querySelector('[data-use-on-screen]').addEventListener('click', async () => {
+    let devices = [];
+    try { const r = await api.getDevices(); devices = Array.isArray(r) ? r : ((r && r.devices) || []); } catch { devices = []; }
+    const dlg = openDialog({
+      title: t('layout.use_on_screen'),
+      size: 'sm',
+      html: devices.length
+        ? `<p style="font-size:13px;color:var(--text-secondary);margin:0 0 10px">${esc(t('layout.pick_screen'))}</p>
+           <ul style="list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px">${devices.map((d) => `<li><a class="btn btn-secondary btn-sm" style="width:100%;justify-content:flex-start" href="#/device/${encodeURIComponent(d.id)}" data-pick-screen>${esc(d.name || d.id)}</a></li>`).join('')}</ul>`
+        : `<p style="font-size:13px;color:var(--text-secondary);margin:0">${esc(t('layout.no_screens'))}</p>`,
+    });
+    dlg.body.querySelectorAll('[data-pick-screen]').forEach((a) => a.addEventListener('click', () => dlg.close()));
+  });
+}

@@ -131,7 +131,7 @@ class ProvisioningActivity : AppCompatActivity() {
         // available; showPairingIfReady() on bind renders it race-free.
         repairMode = intent.getBooleanExtra("EXTRA_REPAIR", false)
         if (repairMode) {
-            serverSection.visibility = View.GONE
+            hideServerSection()
             connectBtn.visibility = View.GONE
             progressBar.visibility = View.VISIBLE
             statusText.text = "This device was unpaired by the server.\nWaiting for re-pair…"
@@ -187,6 +187,10 @@ class ProvisioningActivity : AppCompatActivity() {
         registered = false
         armStuckTimer()
         wsService?.connect(url)
+        // connect() reuses a live socket to the same URL without registering again (#148), so no
+        // device:registered follows. If that socket already holds a code the server accepted, show
+        // it now instead of waiting out the stuck timer (QA pass 3, players-1).
+        showPairingIfReady()
     }
 
     // Fix 1: if we can't register within CONNECT_TIMEOUT_MS the URL is almost certainly wrong or
@@ -208,6 +212,14 @@ class ProvisioningActivity : AppCompatActivity() {
         handler.postDelayed(stuckRunnable!!, CONNECT_TIMEOUT_MS)
     }
 
+    // QA pass 4 devices-3: the URL field must not keep focus and the soft keyboard once its section
+    // is gone (Android 7 left the keyboard up over the pairing code). See ui/HiddenInput.
+    private fun hideServerSection() {
+        val wasShown = serverSection.visibility != View.GONE
+        serverSection.visibility = View.GONE
+        com.remotedisplay.player.ui.HiddenInput.release(com.remotedisplay.player.ui.HiddenInput.of(serverUrlInput), wasShown)
+    }
+
     private fun cancelStuckTimer() {
         stuckRunnable?.let { handler.removeCallbacks(it) }
         stuckRunnable = null
@@ -224,7 +236,7 @@ class ProvisioningActivity : AppCompatActivity() {
             cancelStuckTimer()
             stopRepairTicker()
             progressBar.visibility = View.GONE
-            serverSection.visibility = View.GONE
+            hideServerSection()
             connectBtn.visibility = View.GONE
             pairingSection.visibility = View.VISIBLE
             pairingCodeText.text = code
@@ -265,7 +277,7 @@ class ProvisioningActivity : AppCompatActivity() {
                 // A server-ACCEPTED code takes over the screen; a stale rejected one does not.
                 if (wsService?.isPairingCodeLive() == true) { showPairingIfReady(); return }
                 // Still waiting: keep the code section hidden and show the settle countdown.
-                serverSection.visibility = View.GONE
+                hideServerSection()
                 connectBtn.visibility = View.GONE
                 pairingSection.visibility = View.GONE
                 progressBar.visibility = View.VISIBLE
@@ -294,7 +306,7 @@ class ProvisioningActivity : AppCompatActivity() {
                 progressBar.visibility = View.GONE
                 // Hide the server/connect controls so the pairing code has the
                 // whole screen and stays visible on short/landscape phones.
-                serverSection.visibility = View.GONE
+                hideServerSection()
                 connectBtn.visibility = View.GONE
                 pairingSection.visibility = View.VISIBLE
                 pairingCodeText.text = wsService?.getPairingCode() ?: "------"
@@ -312,7 +324,7 @@ class ProvisioningActivity : AppCompatActivity() {
         ownUnpaired = {
             runOnUiThread {
                 repairMode = true
-                serverSection.visibility = View.GONE
+                hideServerSection()
                 connectBtn.visibility = View.GONE
                 pairingSection.visibility = View.GONE
                 progressBar.visibility = View.VISIBLE
@@ -356,6 +368,12 @@ class ProvisioningActivity : AppCompatActivity() {
             }
             showPairingIfReady()
             if (wsService?.isPairingCodeLive() != true) startRepairTicker()
+        } else {
+            // A fresh setup screen over a service that already registered (device:registered has
+            // fired, so it will not fire again): show the code the server accepted. Before, only a
+            // re-pair did this, and a setup screen started again on an unpaired panel showed the URL
+            // form with no code (QA pass 3, players-1).
+            showPairingIfReady()
         }
     }
 

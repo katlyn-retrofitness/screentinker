@@ -75,6 +75,7 @@ function normaliseInput(body, prev) {
   const b = body && typeof body === 'object' ? body : {};
   const fields = {};
   if (b.name !== undefined || !prev) {
+    if (require('../api-errors').notTextField(b, ['name'])) return { error: 'name must be text', field: 'name' };
     const name = String(b.name == null ? '' : b.name).trim();
     if (!name) return { error: 'Give the cache a name, for example "Main campus".' };
     if (name.length > 80) return { error: 'The name is too long (80 characters at most).' };
@@ -236,7 +237,10 @@ function contentIdsInPayload(payload) {
   if (!payload || typeof payload !== 'object') return out;
   const add = (it) => {
     if (!it || typeof it !== 'object') return;
-    if (it.content_id && !it.remote_url) out.add(String(it.content_id));
+    // #1174: an item swapped to its H.264 copy (lib/video-variants.js stampH264) names a file the
+    // LAN box does not hold under this content id's digest (that is the ORIGINAL's). Left out, so the
+    // player fetches the copy from this server by ?rev= instead of the undecodable original.
+    if (it.content_id && !it.remote_url && !require('../video-variants').isH264CopyFile(it.filepath)) out.add(String(it.content_id));
     // A slide's own photos and clips (ws/deviceSocket.js refreshWidgetRevs, lib/slide-media.js).
     if (Array.isArray(it.widget_media)) for (const m of it.widget_media) add(m);
   };

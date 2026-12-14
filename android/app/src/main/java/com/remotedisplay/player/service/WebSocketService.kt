@@ -861,6 +861,9 @@ class WebSocketService : Service() {
             // WRITE_SETTINGS can be revoked — a value captured once would be wrong on the same
             // hardware from one boot to the next.
             put("capabilities", com.remotedisplay.player.telemetry.PlayerCapabilities.declare(this@WebSocketService))
+            // #1174: the video codecs this box cannot decode (from av1/vp9/hevc), read by the server
+            // only beside the playback.missing_video_codecs capability. An old server ignores it.
+            put("missing_video_codecs", com.remotedisplay.player.telemetry.PlayerCapabilities.missingVideoCodecsJson())
         } catch (e: Throwable) { Log.w("WebSocketService", "identity: ${e.message}") }
     }
 
@@ -1275,7 +1278,10 @@ class WebSocketService : Service() {
              * screen is already on here and there is nothing to fix.
              */
             val screenOn = try { (getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).isInteractive } catch (_: Throwable) { false }
-            if (bringToFront && (!attached || !screenOn)) {
+            // ...and never over the setup screen of a screen that is not paired yet: there nothing
+            // is "attached" by definition, and a MainActivity start replaced it with a fresh one
+            // that had lost the pairing code (QA pass 3, players-1). power/WakeRelaunch.kt.
+            if (com.remotedisplay.player.power.WakeRelaunch.shouldStartActivity(bringToFront, attached, screenOn, config.isPaired)) {
                 try {
                     startActivity(Intent(this@WebSocketService, MainActivity::class.java).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -1677,6 +1683,24 @@ class WebSocketService : Service() {
         } catch (e: Throwable) { Log.w("WebSocketService", "sendOtaStatus: ${e.message}") }
     }
 
+    // #1167: the APK update could not install for a reason a retry will not fix (today only
+    // "signature_mismatch"). Same event as sendOtaStatus plus the reason, so the dashboard can say
+    // so on the device page; a server that predates it ignores the extra keys.
+    fun sendOtaFailure(code: String, version: String) {
+        if (socket?.connected() != true) return
+        try {
+            val s = OtaThrottle.State(config.otaTargetVersion, config.otaAttempts, config.otaLastAttemptAt, config.otaBackoffReported)
+            socket?.emit("device:ota-status", JSONObject().apply {
+                put("device_id", config.deviceId)
+                put("ota_status", OtaThrottle.statusFor(s, System.currentTimeMillis()))
+                put("ota_target_version", config.otaTargetVersion)
+                put("ota_attempts", config.otaAttempts)
+                put("ota_failure", code)
+                put("ota_failure_version", version)
+            })
+        } catch (e: Throwable) { Log.w("WebSocketService", "sendOtaFailure: ${e.message}") }
+    }
+
     fun sendPlaybackState(contentId: String, positionSec: Float) {
         if (socket?.connected() != true) return
         try {
@@ -1782,9 +1806,31 @@ class WebSocketService : Service() {
         } catch (e: Throwable) { Log.w("WebSocketService", "sendPlayStart: ${e.message}") }
     }
 
+    /**
+     * A zone of a multi-zone layout started or ended an item (QA devices-p6-1; ZonePlayLog). Carries
+     * zone_id, and layout_id for a campaign layout step. Live only, as the web player's zone plays are:
+     * the offline queue holds one full-screen play at a time and is not keyed by zone.
+     */
+    fun sendZonePlay(event: String, zoneId: String, contentId: String, contentName: String, durationSec: Int, layoutId: String?, completed: Boolean) {
+        if (socket?.connected() != true) return
+        try {
+            val data = JSONObject().apply {
+                put("device_id", config.deviceId)
+                put("event", event)
+                put("content_id", if (contentId.isEmpty()) JSONObject.NULL else contentId)
+                put("content_name", contentName)
+                put("zone_id", zoneId)
+                if (!layoutId.isNullOrEmpty()) put("layout_id", layoutId)
+                if (event == "play_start") put("duration_sec", if (durationSec > 0) durationSec else JSONObject.NULL)
+                else put("completed", completed)
+            }
+            socket?.emit("device:play-event", data)
+        } catch (e: Throwable) { Log.w("WebSocketService", "sendZonePlay: ${e.message}") }
+    }
+
     /** 3.0 campaigns: a whole layout went on screen (server: play-event layout_start). Live only. */
-    fun sendLayoutStart(layoutId: String, layoutName: String, durationSec: Int) {
-        if (socket?.connected() != true || layoutId.isEmpty()) return
+    fun sendLayoutStart(layoutId: String, layoutName: String, durationSec: Int): Boolean {
+        if (socket?.connected() != true || layoutId.isEmpty()) return false
         try {
             val data = JSONObject().apply {
                 put("device_id", config.deviceId)
@@ -1794,24 +1840,45 @@ class WebSocketService : Service() {
                 put("duration_sec", if (durationSec > 0) durationSec else JSONObject.NULL)
             }
             socket?.emit("device:play-event", data)
+            return true
         } catch (e: Throwable) { Log.w("WebSocketService", "sendLayoutStart: ${e.message}") }
+        return false
+    }
+
+    /**
+     * 3.0 campaigns: the layout step left the screen (server: play-event layout_end closes its
+     * layout row, QA pass 7 devices-p7-1). Live only, like layout_start.
+     */
+    fun sendLayoutEnd(layoutId: String) {
+        if (socket?.connected() != true || layoutId.isEmpty()) return
+        try {
+            val data = JSONObject().apply {
+                put("device_id", config.deviceId)
+                put("event", "layout_end")
+                put("layout_id", layoutId)
+            }
+            socket?.emit("device:play-event", data)
+        } catch (e: Throwable) { Log.w("WebSocketService", "sendLayoutEnd: ${e.message}") }
     }
 
     fun sendPlayEnd(contentId: String, contentName: String, completed: Boolean) {
-        if (socket?.connected() != true) {
-            /*
-             * Offline: close the play we opened and queue it whole. Without a matching start we
-             * have no idea when it began, and inventing one would put a fabricated time into a
-             * report — so an unmatched end is discarded rather than guessed at.
-             */
-            val open = offlineStart
-            offlineStart = null
-            if (open != null && open.first == contentId) {
+        val connected = socket?.connected() == true
+        val open = offlineStart
+        offlineStart = null
+        when (OfflinePlayEnd.decide(connected, open?.first, contentId)) {
+            OfflinePlayEnd.Action.DROP -> return
+            OfflinePlayEnd.Action.QUEUE_WHOLE -> {
+                /*
+                 * The play began offline: close it and queue it whole, with its real start. Online
+                 * too (QA pass 7 devices-p7-4): the server never saw its start, so a bare play_end
+                 * would close nothing. Without a matching start (DROP above) we have no idea when
+                 * it began, and inventing one would put a fabricated time into a report.
+                 */
                 loadQueueOnce()
                 val now = System.currentTimeMillis() / 1000
                 /*
                  * The caller collapses content and widget into one id (MainActivity: `contentId
-                 * ifEmpty widgetId`), so this layer genuinely cannot tell them apart — and must not
+                 * ifEmpty widgetId`), so this layer genuinely cannot tell them apart, and must not
                  * guess. It is sent as content_id and the SERVER resolves which table owns it,
                  * exactly as it already does for live plays.
                  */
@@ -1821,14 +1888,16 @@ class WebSocketService : Service() {
                         contentId = contentId.ifEmpty { null },
                         widgetId = null,
                         contentName = contentName,
-                        startedAtSec = open.third,
+                        startedAtSec = open!!.third,
                         endedAtSec = now,
                         completed = completed,
                     )
                 )
                 persistQueue()
+                if (connected) flushOfflinePlays()
+                return
             }
-            return
+            OfflinePlayEnd.Action.SEND_END -> Unit
         }
         try {
             val data = JSONObject().apply {

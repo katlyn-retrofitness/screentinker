@@ -24,7 +24,6 @@ const upload = require('../middleware/upload');
 const multer = require('multer');   // for MulterError only — the configured instance is `upload` above
 const config = require('../config');
 const { resolveWithin } = require('../lib/safe-path');
-const replicaProxy = require('../lib/replica-proxy');
 const { checkStorageLimit, checkRemoteUrl } = require('../middleware/subscription');
 const { cleanUserText } = require('../middleware/sanitize');
 const { PLATFORM_ROLES, ELEVATED_ROLES } = require('../middleware/auth');
@@ -33,9 +32,10 @@ const { denyReadOnly, resourceAccess, workspaceReachable } = require('../lib/ten
 // #73: the upload ingest (processing + insert) is now shared with the agency router.
 const { ingestUploadedFile, deriveMediaMetadata } = require('../lib/content-ingest');
 const uploadSession = require('../lib/upload-session');
+const apiTok = require('../middleware/apiToken');   // QA pass 7: tokenRevokedSince
 const subscriptionLimits = require('../middleware/subscription');
 const htmlBundle = require('../lib/html-bundle');
-const { finalizeUpload, INLINE_SAFE_EXTS, sniffMime, readHead: readUploadHead, MIME_TO_EXT: UPLOAD_MIME_TO_EXT } = require('../lib/upload-sniff');
+const { finalizeUpload, sniffMime, readHead: readUploadHead, MIME_TO_EXT: UPLOAD_MIME_TO_EXT } = require('../lib/upload-sniff');
 const { digestFile } = require('../lib/content-digest');
 const { normalizeTags, normalizeMeta, parseTags, parseMeta } = require('../lib/content-tags');
 const { unlinkIfUnreferenced, releaseMeshProvenance } = require('../lib/content-files');
@@ -65,7 +65,12 @@ const { LIVE_MIME, RTSP_MIME, HDMI_IN_MIME, LIVE_MIMES, validateRemoteUrl, valid
 // site (POST /, POST /remote, POST /embed, PUT /:id rename) flows through
 // safeFilename, so normalizing here covers all paths.
 function safeFilename(name) {
-  return cleanUserText((name || '').normalize('NFC'));
+  if (name === undefined || name === null || name === '') return cleanUserText('');
+  // A number is taken as its digits; anything else (an object, an array, a boolean) is the
+  // request's fault, answered as a 400 by lib/api-errors.js rather than a 500 from .normalize().
+  const text = require('../lib/api-errors').asText(name);
+  if (text === null) throw require('../lib/api-errors').badRequest('filename must be text');
+  return cleanUserText(text.normalize('NFC'));
 }
 
 // validateRemoteUrl / validatePlayerOpenedUrl now live in ../lib/remote-url (imported
@@ -97,7 +102,9 @@ router.get('/', (req, res) => {
   // #214: a text search (?q=) spans the whole workspace, not just the open folder —
   // "searching for a logo on page 1 shouldn't miss logos in another folder". When q is
   // absent we keep the folder-scoped browse behaviour (a folder shows its DIRECT items only).
-  const q = (req.query.q || '').trim();
+  // ?q=a&q=b arrives as an array: search for the first one.
+  const qRaw = Array.isArray(req.query.q) ? req.query.q[0] : req.query.q;
+  const q = (typeof qRaw === 'string' ? qRaw : '').trim();
   if (!q && folderId !== undefined) {
     if (folderId === 'root' || folderId === '') {
       sql += ' AND c.folder_id IS NULL';
@@ -261,9 +268,7 @@ function uploadContentFilesGuarded(req, res, next) {
         });
       }
       if (err.code === 'LIMIT_FILE_SIZE') {
-        return res.status(400).json({
-          error: `That file is larger than the ${Math.round(config.maxFileSize / (1024 * 1024))} MB limit for a single upload.`,
-        });
+        return res.status(400).json({ error: fileTooLargeMessage(req), max_bytes: config.maxFileSize });
       }
       return res.status(400).json({ error: `Upload rejected: ${err.message}` });
     }
@@ -316,6 +321,8 @@ router.post('/', checkStorageLimit, uploadPreflight, uploadContentFilesGuarded, 
   try {
     if (!req.workspaceId) { discardUploads(req); return res.status(403).json({ error: 'No workspace context. Switch to a workspace before uploading.' }); }
     if (denyReadOnly(req, res)) { discardUploads(req); return; }
+    // QA pass 7: the API token may have been revoked while the files were arriving.
+    if (apiTok.tokenRevokedSince(req)) { discardUploads(req); return res.status(401).json(apiTok.TOKEN_REVOKED_BODY); }
     if (files.length === 0) return res.status(400).json({ error: 'No file uploaded' });
 
     // #73: shared ingest - identical processing + insert for dashboard and agency uploads.
@@ -344,10 +351,37 @@ router.post('/', checkStorageLimit, uploadPreflight, uploadContentFilesGuarded, 
       if (!mime || !UPLOAD_MIME_TO_EXT[mime]) {
         discardUploads(req);
         return res.status(400).json({
-          error: `Unsupported file type (${file.originalname || 'upload'}) — only image, video and audio files are accepted. Nothing in this upload was added.`,
+          error: `${require('../lib/upload-sniff').unsupportedMessage(file.originalname, file.mimetype)} Nothing in this upload was added.`,
         });
       }
     }
+
+    /*
+     * A zip is only a bundle if its central directory says so, and that used to be found out inside
+     * ingest: a refused bundle answered 400 while the files before it in the batch were already
+     * rows (QA verify-g3). Validated here from the staged file, so the batch is refused as a unit.
+     * Ingest validates again; it reads only the directory, never extracts.
+     */
+    for (const file of files) {
+      let mime = null;
+      try { mime = sniffMime(readUploadHead(file.path)); } catch (_) { mime = null; }
+      if (mime !== 'application/zip') continue;
+      const staged = resolveWithin(config.contentDir, file.path);
+      try {
+        if (!staged) throw Object.assign(new Error('Bundle file is unreadable'), { name: 'BundleError' });
+        await htmlBundle.validateBundle(staged);
+      } catch (err) {
+        discardUploads(req);
+        if (err && err.name === 'BundleError') {
+          return res.status(400).json({ error: `${err.message} (${file.originalname || 'upload'}). Nothing in this upload was added.` });
+        }
+        throw err;
+      }
+    }
+
+    // gaps-6: the batch as a whole must fit the allowance (checkStorageLimit only saw usage before it).
+    const over = subscriptionLimits.batchStorageRefusal(req.user.id, req.workspaceId, files);
+    if (over) { discardUploads(req); return res.status(403).json(over); }
 
     const results = [];
     for (; next < files.length; next++) {
@@ -361,6 +395,8 @@ router.post('/', checkStorageLimit, uploadPreflight, uploadContentFilesGuarded, 
     // files[next] was being ingested (ingest removes what it refuses); the rest were never reached.
     discardUploads(req, files.slice(next + 1));
     if (err && err.name === 'UnsupportedUploadError') return res.status(400).json({ error: err.message });
+    // A refused HTML bundle (ratio, unsafe path, size): the validator's message is written for the user.
+    if (err && err.name === 'BundleError') return res.status(400).json({ error: err.message });
     if (err && err.name === 'StorageWriteError') { err.discard(); return res.status(502).json({ error: err.message, code: 'STORAGE_WRITE_FAILED' }); }
     console.error('Upload error:', err);
     res.status(500).json({ error: 'Upload failed' });
@@ -393,6 +429,21 @@ function uploadSessionGate(req, res) {
 
 // Open a session. Answers with the chunk size the SERVER wants, so the limit can be tuned here
 // without shipping a new dashboard.
+/*
+ * QA pass 9: the single-file limit, said once for both upload paths. On a self-hosted server the
+ * person who can change it (a platform admin) is told how: MAX_FILE_SIZE, which takes a suffix
+ * (5GB) and needs a restart. Everyone else, and every hosted tenant, gets the limit only.
+ */
+function fileTooLargeMessage(req) {
+  const mb = Math.round(config.maxFileSize / 1048576);
+  const limit = mb >= 1024 && mb % 1024 === 0 ? `${mb / 1024} GB` : `${mb} MB`;
+  let msg = `That file is larger than the ${limit} limit for a single upload.`;
+  if (config.selfHosted && req && req.user && PLATFORM_ROLES.includes(req.user.role)) {
+    msg += ' To allow larger files, set MAX_FILE_SIZE on this server (for example MAX_FILE_SIZE=5GB) and restart it.';
+  }
+  return msg;
+}
+
 router.post('/uploads', checkStorageLimit, (req, res) => {
   if (!uploadSessionGate(req, res)) return;
   const { filename, size, folder_id: folderId } = req.body || {};
@@ -402,9 +453,7 @@ router.post('/uploads', checkStorageLimit, (req, res) => {
     return res.status(400).json({ error: 'filename and a positive size are required' });
   }
   if (declared > config.maxFileSize) {
-    return res.status(413).json({
-      error: `file is larger than the ${Math.round(config.maxFileSize / 1048576)}MB limit`,
-    });
+    return res.status(413).json({ error: fileTooLargeMessage(req), max_bytes: config.maxFileSize });
   }
 
   /*
@@ -448,7 +497,7 @@ router.post('/uploads', checkStorageLimit, (req, res) => {
   res.status(201).json({
     id: session.id,
     offset: 0,
-    chunk_size: uploadSession.CHUNK_SIZE,
+    chunk_size: uploadSession.chunkSizeFor(session.declared_size),
     declared_size: session.declared_size,
   });
 });
@@ -483,7 +532,7 @@ router.get('/uploads/:id', (req, res) => {
     filename: session.filename,
     offset: uploadSession.offsetOf(session),
     declared_size: session.declared_size,
-    chunk_size: uploadSession.CHUNK_SIZE,
+    chunk_size: uploadSession.chunkSizeFor(session.declared_size),
     folder_id: session.folder_id,
   });
 });
@@ -500,6 +549,8 @@ router.patch('/uploads/:id',
     if (!uploadSessionGate(req, res)) return;
     const session = uploadSession.get(req.params.id, req.workspaceId);
     if (!session) return res.status(404).json({ error: 'no such upload' });
+    // QA pass 7: a token revoked while this chunk was arriving cannot add it, and cannot finish the upload.
+    if (apiTok.tokenRevokedSince(req)) { uploadSession.discard(session); return res.status(401).json(apiTok.TOKEN_REVOKED_BODY); }
 
     const declaredOffset = Number(req.get('Upload-Offset'));
     if (!Number.isFinite(declaredOffset) || declaredOffset < 0) {
@@ -538,6 +589,7 @@ router.post('/uploads/:id/finalize', async (req, res) => {
   if (!uploadSessionGate(req, res)) return;
   const session = uploadSession.get(req.params.id, req.workspaceId);
   if (!session) return res.status(404).json({ error: 'no such upload' });
+  if (apiTok.tokenRevokedSince(req)) { uploadSession.discard(session); return res.status(401).json(apiTok.TOKEN_REVOKED_BODY); }
 
   const offset = uploadSession.offsetOf(session);
   if (!uploadSession.isComplete(session)) {
@@ -599,7 +651,7 @@ router.post('/uploads/:id/finalize', async (req, res) => {
      * keeping it would invite a client to retry a finalize that can never succeed.
      */
     uploadSession.discard(session);
-    if (err && err.name === 'UnsupportedUploadError') return res.status(400).json({ error: err.message });
+    if (err && (err.name === 'UnsupportedUploadError' || err.name === 'BundleError')) return res.status(400).json({ error: err.message });
     console.error('Resumable finalize error:', err);
     res.status(500).json({ error: 'Upload failed' });
   }
@@ -776,6 +828,7 @@ router.post('/hold', (req, res) => {
     const { HOLD_MIME, HOLD_MODES, holdUrl } = require('../lib/hold-item');
     const mode = req.body && req.body.mode ? String(req.body.mode) : 'blank';
     if (!HOLD_MODES.includes(mode)) return res.status(400).json({ error: `mode must be one of: ${HOLD_MODES.join(', ')}` });
+    if (require('../lib/api-errors').notTextField(req.body, ['name'])) return res.status(400).json({ error: 'name must be text', field: 'name' });
     const name = (req.body && req.body.name && String(req.body.name).trim()) || (mode === 'freeze' ? 'Hold (freeze frame)' : 'Hold (blank)');
     const id = uuidv4();
     db.prepare(`
@@ -1006,7 +1059,8 @@ function purgeContentRow(content) {
   // ⚠️ Its own try: a filesystem error must never skip (or be mistaken for) the DB work above.
   try { revisionsLib.removeRetainedFiles(id); }
   catch (e) { console.warn(`[content] could not remove retained history for ${id}: ${e.message}`); }
-  return affected;
+  // A screen playing the content AND a scrubbed snapshot playlist was listed twice.
+  return [...new Set(affected)];
 }
 
 // #213: push a playlist refresh to a set of device ids (deduped). Silent on any failure.
@@ -1084,6 +1138,105 @@ router.post('/batch/move', (req, res) => {
   res.json({ success: true, moved: rows.length, folder_id: folderId });
 });
 
+/*
+ * QA pass 9: tags a smart playlist chooses by. Renaming 'open-day' to 'open-day-2027' used to mean
+ * adding the new tag and removing the old one, which emptied the smart playlist at once (its screen
+ * fell to "Waiting for content") and nothing said a playlist used the tag.
+ *
+ * smartPlaylistsUsingTags: the workspace's smart playlists with a tag rule naming one of `tags`, in
+ * the rules being edited or the released ones.
+ */
+function smartPlaylistsUsingTags(workspaceId, tags) {
+  const want = new Set(tags);
+  const out = [];
+  if (!workspaceId || !want.size) return out;
+  const rows = db.prepare('SELECT id, name, smart_rules, published_smart_rules FROM playlists WHERE workspace_id = ? AND (smart_rules IS NOT NULL OR published_smart_rules IS NOT NULL) ORDER BY name COLLATE NOCASE').all(workspaceId);
+  for (const r of rows) {
+    const used = new Set();
+    for (const raw of [r.smart_rules, r.published_smart_rules]) {
+      let rules = null;
+      try { rules = raw ? JSON.parse(raw) : null; } catch (_) { rules = null; }
+      for (const rule of (rules && Array.isArray(rules.rules) ? rules.rules : [])) {
+        if (rule && rule.field === 'tag' && want.has(String(rule.value || '').toLowerCase())) used.add(String(rule.value).toLowerCase());
+      }
+    }
+    if (used.size) out.push({ id: r.id, name: r.name, tags: [...used].sort() });
+  }
+  return out;
+}
+
+// Which smart playlists choose by these tags (?tag=a&tag=b), so the library can warn before a removal.
+// ⚠️ Before GET /:id/usage, which would read 'tags' as a content id.
+router.get('/tags/usage', (req, res) => {
+  if (!req.workspaceId) return res.json({ smart_playlists: [] });
+  const raw = req.query.tag === undefined ? [] : [].concat(req.query.tag).slice(0, 50);
+  const tags = normalizeTags(raw.map(String));
+  if (tags === false) return res.status(400).json({ error: 'tag must be one or more labels' });
+  res.json({ smart_playlists: smartPlaylistsUsingTags(req.workspaceId, tags) });
+});
+
+/*
+ * Rename a tag across the workspace's content AND its smart playlists' tag rules, in one
+ * transaction, so a smart playlist follows the new name and never empties on the way. The rules
+ * being edited and the released ones are rewritten alike: what the playlist plays does not change
+ * (the same items carry the new name), so no review or republish is due. A merge (renaming onto a
+ * tag some items already have) just drops the duplicate.
+ */
+router.post('/tags/rename', (req, res) => {
+  if (!req.workspaceId) return res.status(400).json({ error: 'No workspace selected' });
+  const from = normalizeTags(typeof req.body.from === 'string' ? [req.body.from] : []);
+  const to = normalizeTags(typeof req.body.to === 'string' ? [req.body.to] : []);
+  if (!from || !from.length || !to || !to.length) return res.status(400).json({ error: 'from and to must each be a tag label' });
+  const [a, b] = [from[0], to[0]];
+  if (a === b) return res.status(400).json({ error: 'The new name is the same as the old one' });
+  const ws = db.prepare('SELECT * FROM workspaces WHERE id = ?').get(req.workspaceId);
+  const ctx = ws && resourceAccess(req, ws);
+  if (!ctx) return res.status(404).json({ error: 'Workspace not found' });
+  if (!ctx.actingAs && ctx.workspaceRole === 'workspace_viewer') return res.status(403).json({ error: 'Read-only access' });
+
+  const like = '%"' + a.replace(/[\\%_]/g, (m) => '\\' + m) + '"%';
+  const rows = db.prepare("SELECT * FROM content WHERE workspace_id = ? AND tags LIKE ? ESCAPE '\\'").all(req.workspaceId, like)
+    .filter((c) => parseTags(c.tags).includes(a));
+  const locked = rows.filter((c) => !contentWritable(req, c));
+  if (locked.length) return res.status(403).json({ error: `You cannot change ${locked[0].filename}, which has this tag`, code: 'TAG_RENAME_DENIED' });
+  const playlists = smartPlaylistsUsingTags(req.workspaceId, [a]);
+  const pls = require('./playlists');
+  for (const p of playlists) {
+    if (typeof pls.adminLockedFor === 'function' && pls.adminLockedFor(req, p.id)) {
+      return res.status(403).json({ error: `Only an administrator can change the smart playlist ${p.name}, which uses this tag`, code: 'PLAYLIST_ADMIN_LOCKED' });
+    }
+  }
+  const renameRules = (raw) => {
+    if (!raw) return raw;
+    let obj;
+    try { obj = JSON.parse(raw); } catch (_) { return raw; }
+    if (!obj || !Array.isArray(obj.rules)) return raw;
+    let changed = false;
+    for (const rule of obj.rules) {
+      if (rule && rule.field === 'tag' && String(rule.value || '').toLowerCase() === a) { rule.value = b; changed = true; }
+    }
+    return changed ? JSON.stringify(obj) : raw;
+  };
+  db.transaction(() => {
+    const upd = db.prepare('UPDATE content SET tags = ? WHERE id = ?');
+    for (const c of rows) {
+      const next = [];
+      for (const tg of parseTags(c.tags)) { const v = tg === a ? b : tg; if (!next.includes(v)) next.push(v); }
+      upd.run(JSON.stringify(next), c.id);
+    }
+    const updPl = db.prepare('UPDATE playlists SET smart_rules = ?, published_smart_rules = ? WHERE id = ?');
+    for (const p of playlists) {
+      const r = db.prepare('SELECT smart_rules, published_smart_rules FROM playlists WHERE id = ?').get(p.id);
+      updPl.run(renameRules(r.smart_rules), renameRules(r.published_smart_rules), p.id);
+    }
+  })();
+  const actor = require('../lib/releases').actorOf(req);
+  for (const c of rows) {
+    try { revisionsLib.recordCurrent(db, 'content', c.id, { actor, summary: `Renamed tag ${a} to ${b}` }); } catch (_) { /* history is best-effort */ }
+  }
+  res.json({ success: true, from: a, to: b, updated: rows.length, smart_playlists: playlists.map((p) => ({ id: p.id, name: p.name })) });
+});
+
 // Where one item is used: the playlists by name, and counts of every other kind of reference
 // (lib/content-library.js). Read access, like the item itself.
 router.get('/:id/usage', (req, res) => {
@@ -1129,7 +1282,10 @@ router.post('/batch/tags', (req, res) => {
   for (const id of next.keys()) {
     try { revisionsLib.recordCurrent(db, 'content', id, { actor, summary: 'Updated tags' }); } catch (_) { /* history is best-effort */ }
   }
-  res.json({ success: true, updated: rows.length });
+  // QA pass 9: say which smart playlists choose by a removed tag (the library asks before, this is
+  // for every other caller of the API).
+  const smart = remove.length ? smartPlaylistsUsingTags(req.workspaceId, remove).map((p) => ({ id: p.id, name: p.name, tags: p.tags })) : [];
+  res.json({ success: true, updated: rows.length, ...(smart.length ? { smart_playlists_using_removed: smart } : {}) });
 });
 
 // Get content metadata
@@ -1149,6 +1305,15 @@ router.get('/:id/image-as-video-status', (req, res) => {
   const content = checkContentRead(req, res);
   if (!content) return;
   res.json(require('../lib/image-as-video-variants').describe(content));
+});
+
+// Try a failed image-as-video conversion again. Write access: it spends server CPU.
+router.post('/:id/image-as-video/retry', (req, res) => {
+  const content = checkContentWrite(req, res);
+  if (!content) return;
+  const iav = require('../lib/image-as-video-variants');
+  const requeued = iav.retry(content.id);
+  res.json({ requeued, ...iav.describe(content) });
 });
 
 // Try the failed (or allowance-refused) copies again. Write access: it spends server CPU.
@@ -1378,6 +1543,7 @@ router.put('/:id', (req, res) => {
  * bytes on disk. This route used to authorise AFTER upload.single had written the whole file, then
  * return without removing it — an orphan `.part` per refused request that nothing ever sweeps.
  */
+// The subtitle and audio-track uploads use the same preflight, for the same reason.
 function replacePreflight(req, res, next) {
   if (!checkContentWrite(req, res)) return;
   next();
@@ -1386,7 +1552,29 @@ router.put('/:id/replace', replacePreflight, upload.single('file'), async (req, 
   // Re-read after the upload: the row may have changed (or gone) while the bytes were arriving.
   const content = checkContentWrite(req, res);
   if (!content) { discardUploads(req); return; }
+  // QA pass 9 (verify9-1): the token may have been revoked (or its creator removed) while the bytes
+  // were arriving. Refused like every other upload route; the old bytes stay live.
+  if (apiTok.tokenRevokedSince(req)) { discardUploads(req); return res.status(401).json(apiTok.TOKEN_REVOKED_BODY); }
   if (!req.file) return res.status(400).json({ error: 'No file provided' });
+
+  /*
+   * The allowance is charged the size DIFFERENCE (QA verify-g1). A replace stored any size, so an
+   * account could go past its limit one replace at a time while a fresh upload of the same file
+   * was refused. Charged to whoever's total the row counts in (the item's owner, or its
+   * organization when limits are per organization). No check before multer: an account already
+   * over its limit may still replace a file with a smaller one, which frees space.
+   */
+  const growth = (Number(req.file.size) || 0) - (Number(content.file_size) || 0);
+  if (growth > 0) {
+    const over = subscriptionLimits.batchStorageRefusal(content.user_id || req.user.id, content.workspace_id, [{ size: growth }]);
+    if (over) {
+      discardUploads(req);
+      return res.status(403).json({
+        ...over,
+        error: over.error.replace('Nothing in this upload was added.', 'The file was not replaced.'),
+      });
+    }
+  }
 
   const { replaceContentBytes } = require('../lib/content-replace');
   const out = await replaceContentBytes({ content, file: req.file, actor: require('../lib/releases').actorOf(req), writer: req, reqOrIo: req });
@@ -1396,13 +1584,15 @@ router.put('/:id/replace', replacePreflight, upload.single('file'), async (req, 
 // #216: upload a WebVTT subtitle track for an uploaded video. Stores the .vtt in the
 // content dir (served at /uploads/content/<file>) and records its filename + language on
 // the content row. Replaces any existing subtitle (old file removed).
-router.post('/:id/subtitle', upload.subtitleUpload.single('subtitle'), async (req, res) => {
+router.post('/:id/subtitle', replacePreflight, upload.subtitleUpload.single('subtitle'), async (req, res) => {
   const content = checkContentWrite(req, res);
   if (!content) {
     // checkContentWrite already sent the response; clean up the orphaned upload.
     discardUploads(req);
     return;
   }
+  // QA pass 9 (verify9-1): same re-check as the replace route above.
+  if (apiTok.tokenRevokedSince(req)) { discardUploads(req); return res.status(401).json(apiTok.TOKEN_REVOKED_BODY); }
   if (!req.file) return res.status(400).json({ error: 'No subtitle file provided' });
 
   // Remove the previous subtitle file if there was one, unless it is shared (see purgeContentRow).
@@ -1441,11 +1631,16 @@ router.get('/:id/audio-tracks', (req, res) => {
 
 // Add or replace the track for one language. Multipart: `audio` (required to create), optional
 // `caption` (.vtt), plus `lang` (required), `label`, `is_default`.
-router.post('/:id/audio-tracks', upload.audioTrackUpload.fields([
+router.post('/:id/audio-tracks', replacePreflight, upload.audioTrackUpload.fields([
   { name: 'audio', maxCount: 1 }, { name: 'caption', maxCount: 1 },
 ]), (req, res) => {
   const content = checkContentWrite(req, res);
   if (!content) { discardUploads(req); return; }
+  // QA pass 9 (verify9-1): same re-check as the replace route above.
+  if (apiTok.tokenRevokedSince(req)) { discardUploads(req); return res.status(401).json(apiTok.TOKEN_REVOKED_BODY); }
+  // A repeated form field arrives as a list: refused like PUT does (QA verify6-3), not stored as "x,y".
+  const badText = require('../lib/api-errors').notTextField(req.body, ['lang', 'label']);
+  if (badText) { discardUploads(req); return res.status(400).json(require('../lib/api-errors').notTextBody(badText)); }
   const lang = req.body.lang ? String(req.body.lang).trim().slice(0, 35) : '';
   if (!lang) { discardUploads(req); return res.status(400).json({ error: 'A language is required' }); }
   const audioFile = req.files && req.files.audio && req.files.audio[0];
@@ -1473,6 +1668,7 @@ router.put('/:id/audio-tracks/:lang', (req, res) => {
   const lang = String(req.params.lang).slice(0, 35);
   const existing = audioTracks.listTracks(content.id).find((t) => t.lang === lang);
   if (!existing) return res.status(404).json({ error: 'No track for that language' });
+  if (require('../lib/api-errors').notTextField(req.body, ['label'])) return res.status(400).json({ error: 'label must be text', field: 'label' });
   audioTracks.upsertTrack(content.id, {
     lang,
     label: req.body.label !== undefined ? String(req.body.label).slice(0, 80) : undefined,
@@ -1489,55 +1685,6 @@ router.delete('/:id/audio-tracks/:lang', (req, res) => {
   res.json({ ok: removed });
 });
 
-// Uploads share the dashboard origin — see server.js hardenUploadResponse. Same rule
-// applied here so these routes are safe on their own merits, not because another mount
-// happens to be registered first.
-function hardenUploadResponse(res, filename) {
-  res.setHeader('Content-Security-Policy', 'sandbox');
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  if (!INLINE_SAFE_EXTS.has(path.extname(String(filename || '')).toLowerCase())) {
-    res.setHeader('Content-Type', 'application/octet-stream');
-    res.setHeader('Content-Disposition', 'attachment');
-  }
-}
-
-/*
- * Scale-out (docs/scale-out.md): the row was copied from the primary but the bytes were not. When
- * the local file is absent and the row's workspace is a copy, the request is forwarded to the
- * primary as-is (the caller's token travels with it) and the answer streamed back. No cache in C1.
- */
-function fetchThroughIfCopied(req, res, content, localPath) {
-  if (!config.primaryUrl || !content.workspace_id || fs.existsSync(localPath)) return false;
-  const ws = db.prepare('SELECT origin_node_id FROM workspaces WHERE id = ?').get(content.workspace_id);
-  if (!replicaProxy.isCopiedWorkspace(ws)) return false;
-  // C3: under a caches-content edge, store first and serve the local file; otherwise serve through.
-  const contentCache = require('../lib/mesh/content-cache');
-  if (!contentCache.edgeForContent(db, content)) { replicaProxy.proxyToPrimary(req, res, config); return true; }
-  contentCache.ensure(db, config, content).then((r) => {
-    if (!(r.ok && fs.existsSync(localPath))) return replicaProxy.proxyToPrimary(req, res, config);
-    hardenUploadResponse(res, path.basename(localPath));
-    res.setHeader('x-st-replica-cache', 'stored');
-    res.sendFile(localPath);
-  });
-  return true;
-}
-
-// Serve content file
-router.get('/:id/file', (req, res) => {
-  const content = checkContentRead(req, res);
-  if (!content) return;
-  if (!content.filepath) return res.status(404).json({ error: 'No file (remote URL content)' });
-  // Prevent path traversal
-  const safePath = path.resolve(config.contentDir, path.basename(content.filepath));
-  if (!safePath.startsWith(path.resolve(config.contentDir))) return res.status(403).json({ error: 'Invalid path' });
-  if (!fs.existsSync(safePath) && storageServe.storedElsewhere(content)) {
-    return storageServe.serveFromStorage(req, res, content, 'asset', { harden: hardenUploadResponse });
-  }
-  if (fetchThroughIfCopied(req, res, content, safePath)) return;
-  hardenUploadResponse(res, content.filepath);
-  res.sendFile(safePath);
-});
-
 /*
  * Every stored copy of this item, its state, and which one a read would use right now — the
  * "anything available" view (lib/storage/locations.describe). Org admin only: it names buckets and
@@ -1548,21 +1695,6 @@ router.get('/:id/locations', (req, res) => {
   if (!content) return;
   if (!require('../lib/permissions').isOrgAdmin(req)) return res.status(403).json({ error: 'Organization admin required' });
   res.json(storageLocations.describe(content));
-});
-
-// Serve thumbnail
-router.get('/:id/thumbnail', (req, res) => {
-  const content = checkContentRead(req, res);
-  if (!content) return;
-  if (!content.thumbnail_path) return res.status(404).json({ error: 'Thumbnail not found' });
-  const safePath = path.resolve(config.contentDir, path.basename(content.thumbnail_path));
-  if (!safePath.startsWith(path.resolve(config.contentDir))) return res.status(403).json({ error: 'Invalid path' });
-  if (!fs.existsSync(safePath) && storageServe.storedElsewhere(content)) {
-    return storageServe.serveFromStorage(req, res, content, 'thumb', { harden: hardenUploadResponse });
-  }
-  if (fetchThroughIfCopied(req, res, content, safePath)) return;
-  hardenUploadResponse(res, content.thumbnail_path);
-  res.sendFile(safePath);
 });
 
 // Delete content

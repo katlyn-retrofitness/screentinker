@@ -44,6 +44,7 @@ function intInRange(v, def, lo, hi) {
 
 function validateTriggerBody(db, workspaceId, b, { id = null, kind = 'normal' } = {}) {
   const emergency = kind === 'emergency';
+  if (require('./api-errors').notTextField(b, ['name'])) return 'name must be text';
   if (!b.name || !String(b.name).trim()) return 'name required';
 
   if (!TOKEN_RE.test(String(b.match_token || ''))) return `invalid match_token — ${TOKEN_HINT}`;
@@ -212,6 +213,19 @@ function validateTriggerBody(db, workspaceId, b, { id = null, kind = 'normal' } 
       return `"${tok}" is already used as a fire or clear token by another trigger in this `
         + 'workspace — fire and clear tokens share one namespace, and a duplicate would resolve '
         + 'to whichever trigger the database returned first';
+    }
+  }
+  /*
+   * ⚠️ AND NOT A SCREEN'S CLEAR-ALL CODE. evaluate() tests the clear-all code before any trigger, so
+   * a trigger whose fire or clear code equals it could never fire (or clear) on that screen. The
+   * device side (routes/devices.js trigger-config) refuses the same clash the other way round.
+   */
+  const clearAllOf = db.prepare('SELECT name FROM devices WHERE workspace_id = ? AND trigger_clear_all_token = ? LIMIT 1');
+  for (const tok of tokens) {
+    const screen = clearAllOf.get(workspaceId, tok);
+    if (screen) {
+      return `"${tok}" is already the clear-all code of the screen "${screen.name}". The clear-all code is `
+        + 'resolved before per-trigger codes, so it would silently shadow this trigger';
     }
   }
 

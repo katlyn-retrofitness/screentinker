@@ -35,8 +35,24 @@ docker compose ps          # wait for "(healthy)"; the first boot runs database 
 curl -s localhost:3001/api/status
 ```
 
-Open `http://<server>:3001` and **register**. With `SELF_HOSTED=true` (set in the example) the
-first account is the platform admin and there is no billing.
+Open `http://<server>:3001` and **register**. With `SELF_HOSTED=true` (the image's default, and
+set in the example) the first account is the platform admin and there is no billing.
+
+The first account needs the **one-time setup code** the server prints in its log while it has no
+accounts, so nobody who merely reaches the page first can take the server:
+
+```bash
+docker compose logs screentinker | grep -A1 "SETUP CODE"
+```
+
+A new code is printed on every start until the first account exists; use the latest one. For an
+automated install, preset it with `ST_SETUP_CODE` (at least 8 letters or digits; it is never logged).
+
+Ten wrong codes from one address lock that address out for 15 minutes. After 200 wrong codes in 15
+minutes from any mix of addresses, every address that sent a wrong code waits and any other address
+gets one try, so the owner can still set up from a machine that has not guessed. The address is
+the connection's own unless it came through a proxy you list in `VIEW_TRUSTED_PROXIES` (for example
+`127.0.0.1` for nginx on the same box): a client cannot pick its address with `X-Forwarded-For`.
 
 ## 2. Configuration
 
@@ -58,10 +74,11 @@ set:
 
 | Variable | What it does |
 |---|---|
-| `SELF_HOSTED` | `true`: first user is admin, no billing, no hosted signup mail. |
+| `SELF_HOSTED` | `true` (or `1`, `yes`, `on`): first user is admin (with the setup code), no billing, no hosted signup mail. **The image sets `SELF_HOSTED=true` itself**, so a bare `docker run` is self-hosted; a hosted operator overrides it with `SELF_HOSTED=false` and `HOSTED_INSTANCE=true`. A value the server does not understand is warned about at boot and counts as off, and so is a server (outside the image) where neither `SELF_HOSTED` nor `HOSTED_INSTANCE` is set at all: it then runs in hosted mode and the first account to register becomes the platform administrator. |
+| `ST_SETUP_CODE` | Presets the one-time code the first account needs (otherwise a random one is printed in the log). Never logged; deleted once the first account exists. |
 | `APP_URL` | The public URL. Without it, emailed links (verification, reset, invites) use whatever host a request claims. |
 | `EMAIL_TRANSPORT=smtp` with `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` | Outgoing mail (verification, password reset, invites, alerts). |
-| `DISABLE_HOMEPAGE` | `true`: `/` goes straight to the app instead of the landing page. |
+| `DISABLE_HOMEPAGE` | `true`: `/` goes straight to the app instead of the landing page. (With `SELF_HOSTED=true`, `/` and `/pricing` already go to the setup form until the first account exists, and to `/app` after it: the marketing pages advertise the hosted cloud's trial and prices.) |
 | `TERMS_URL`, `PRIVACY_URL` | Self-hosted: your own terms of use and privacy policy; `/legal/terms` and `/legal/privacy` redirect there. Unset: a neutral page saying the instance is run by you (screentinker.com's terms are never shown on a self-hosted server). |
 | `HIDE_BILLING` | `true`: hide the billing pages in the dashboard (display only). |
 | `ST_HIDE_MIXER` | `true`: hide the Mixer page and the Broadcast view, and answer 404 on `/api/mixer` and `/api/stream-out`. The Mixer is already hidden without `SELF_HOSTED=true`. Players keep what is on air; stream outputs already running keep running, so stop them first. |
@@ -92,6 +109,37 @@ The `st-data` named volume holds everything that must survive an upgrade:
 
 Recreating or upgrading the container never touches the volume. `docker compose down -v` **deletes
 it**; never use `-v` on a real install.
+
+### The user the server runs as
+
+The server runs as the unprivileged user `screentinker` (uid and gid **1001**), not as root, so a
+bug in ffmpeg or a dependency reached through an uploaded file is not root in the container. The
+container still starts as root for a moment: its entrypoint makes sure `/data` belongs to 1001, then
+drops to that user and starts the server.
+
+- **Upgrading from an image that ran as root needs nothing from you.** The first start sees a volume
+  owned by root and re-owns it, entry by entry, once (on a large library that first start takes a
+  little longer and logs `re-owning /data`). Later starts only look at the top two levels of `/data`.
+  Links are never followed, and a file with more than one hard link is never re-owned (it may be a
+  link to a file outside `/data`); each one is named in the log as `left alone`. Read-only entries,
+  such as a `ScreenTinker.apk` mounted `:ro`, are skipped without a warning.
+- **Bind mounts** (`./data:/data`) are re-owned the same way, so the host directory becomes owned by
+  uid 1001.
+- **Your own uid instead:** run the container as that user (`user: "1234:1234"` in compose, or
+  `runAsUser` in Kubernetes) and make `/data` writable by it. Started that way, the entrypoint
+  changes nothing. Or keep the start as root and set `ST_UID` / `ST_GID`: the entrypoint re-owns
+  `/data` to them and runs the server as them.
+- **A `/data` the server cannot write** stops it at once with exit code 73 and one line such as
+  `[boot] FATAL: cannot write /data/db (EACCES). The server runs as 1234:1234; /data is owned by
+  1001:1001, mode 755. Fix: ...`, naming the folder to fix.
+- **A filesystem that refuses `chown`** (an NFS export with root squash, a CIFS mount) is left as it
+  is and logged; give it to uid 1001 with its mount options, or run as its owner with `user:`.
+- `ST_UID=0` runs the server as root, as earlier images did. Only for the [-av image](broadcast-docker.md)
+  if you want its browser in the separate `st-render` user. Owners are not changed then, but the
+  entrypoint removes other users' access to `/data` (and to `UPLOADS_DIR`, `CERTS_DIR` and the
+  `DB_PATH` folder when they are set elsewhere) on every start, so that browser cannot read them.
+- `docker compose exec` runs as root by default. Anything such a command creates under `/data` (a
+  `VACUUM INTO` backup, say) is re-owned at the next start; add `--user screentinker` to avoid it.
 
 ## 4. HTTPS and a reverse proxy
 
@@ -199,14 +247,22 @@ which is unsigned: a retail Samsung panel needs a partner-signed one at `/data/S
 
 ## 6. Backups
 
+A complete backup is three things, all in the volume: the database (`/data/db/`), the encryption
+key (`/data/certs/.jwt_secret`, or your `JWT_SECRET` if you set one) and the media
+(`/data/uploads/`). Two-factor secrets and every secret saved in the dashboard are encrypted with
+the key: a database restored without it signs everyone out, refuses every two-factor code (only
+recovery codes work) and cannot read those secrets. The dashboard's **Download DB Backup** is the
+database only, on purpose; keep the key and the media as well.
+
 The database is the one thing to back up carefully: copying the file while the server writes to it
 can give a broken copy. Let SQLite make a consistent one:
 
 ```bash
-docker compose exec screentinker node -e 'new (require("better-sqlite3"))("/data/db/remote_display.db",{readonly:true}).exec("VACUUM INTO \x27/data/db/backup-" + new Date().toISOString().slice(0,10) + ".db\x27")'
+docker compose exec screentinker node ../scripts/db-tool.js snapshot /data/db/remote_display.db /data/db/backup-$(date +%F).db
 ```
 
-That writes the copy into the volume. To take everything off the host (database copy, uploads,
+That is `VACUUM INTO` through the server's own SQLite, with its WAL checkpointer paused while it
+reads, and it prints `ok` once the copy passes `quick_check` (the same as `scripts/backup.sh`). It writes the copy into the volume. To take everything off the host (database copy, uploads,
 keys), archive the volume:
 
 ```bash
@@ -215,7 +271,23 @@ docker run --rm -v screentinker_st-data:/data:ro -v "$PWD":/out debian:12-slim \
 ```
 
 The volume's full name is `<project>_st-data`, where the project is the compose directory's name
-(`screentinker` for `/opt/screentinker`); `docker volume ls` shows it.
+(`screentinker` for `/opt/screentinker`); `docker volume ls` shows it. The archive holds the key, so
+keep it as private as the key itself.
+
+**Restore** into an empty volume (a new host, or after `docker compose down -v`):
+
+```bash
+docker compose down
+docker run --rm -v screentinker_st-data:/data -v "$PWD":/in debian:12-slim \
+  sh -c 'cd /data && tar xzf /in/st-data-<date>.tgz && rm -f db/remote_display.db-wal db/remote_display.db-shm'
+docker compose up -d
+```
+
+To restore only a database copy taken with `db-tool.js snapshot`, stop the container, put the copy
+back as `/data/db/remote_display.db` (removing its `-wal` and `-shm` files), keep
+`/data/certs/.jwt_secret` from the same server, and start it. If the log shows
+`[secrets] ⚠️ The encryption key does not match this database`, the key is not the one that
+database was used with.
 
 ## 7. Upgrading
 
@@ -224,7 +296,7 @@ Read the release notes first, then:
 ```bash
 cd /opt/screentinker
 cp -a docker-compose.yml docker-compose.yml.bak-pre-3.2.2
-docker compose exec screentinker node -e 'new (require("better-sqlite3"))("/data/db/remote_display.db",{readonly:true}).exec("VACUUM INTO \x27/data/db/pre-3.2.2.db\x27")'
+docker compose exec screentinker node ../scripts/db-tool.js snapshot /data/db/remote_display.db /data/db/pre-3.2.2.db
 sed -i 's|screentinker/screentinker:3.2.1|screentinker/screentinker:3.2.2|' docker-compose.yml
 docker compose pull && docker compose up -d
 docker compose ps && curl -s localhost:3001/api/status
@@ -258,7 +330,7 @@ own. It holds `docker.sock`, which is root on the host; read
 
 ```bash
 docker compose logs -f screentinker              # logs (add ACCESS_LOG: "true" for HTTP access lines)
-docker compose exec screentinker node ../scripts/reset-admin.js   # locked out: a one-hour admin token
+docker compose exec screentinker node ../scripts/reset-admin.js   # locked out: a single-use admin token (it prints how to use it)
 docker compose restart screentinker
 ```
 

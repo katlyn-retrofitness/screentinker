@@ -212,6 +212,83 @@ for a procurement pack.
 | `fonts/<font id>/…` | Uploaded fonts. |
 | `workspaces/<id>/export.json` | Each workspace in the format **Settings → Import data** reads. To restore one workspace, zip its `export.json` together with `files/`. |
 
+### Move one workspace
+
+**Settings → Your data** has two exports in the same import format (`screentinker-export-v3`):
+
+- **Export My Data** exports what *you* created, in every workspace you belong to. Items other
+  members created are not in it.
+- **Export this workspace** (workspace admins, and the organization's owners and admins) exports
+  everything in the workspace you are in, whoever created it. It is the same file the organization
+  export writes for each workspace. The API is `GET /api/status/export?scope=workspace`.
+
+Tick **Include media files** for a zip with the media. **Import Data** adds the file to the
+workspace you are in.
+
+The file carries screens, content (with its expiry, whether it is active, and its tags and meta),
+widgets, layouts and zones, playlists (with the zone of every item and the version that was last
+published), schedules, video walls, groups, zone overrides of groups and screens, kiosk pages, data
+sources, slide decks and their translations, alerts and branding. A workspace export also carries
+its "Now serving" queues (name, timezone, daily limit, sound) and curbside locations (name,
+timezone, spots, words), never their customer and staff links, tickets or check-ins. On import:
+
+- Each queue and curbside location is created again with new links, and the "Now serving" and
+  curbside widgets show the new one. The old QR codes and staff links do not work on the new server:
+  the import notes name each queue and location to print a new QR code for, and today's numbers
+  start again at 1. A widget that named a queue or location the file does not carry (an older
+  export, a personal export) shows nothing until one is picked, and the notes name that widget. If
+  Now serving or Curbside pickup is view-only or hidden for you, they are not created and the notes
+  say so, with one note for each widget that showed one (it shows nothing until a workspace admin
+  creates the queue or location and it is picked in the widget).
+- A complete organization export restored on another server (Org import, `docs/move-server.md`)
+  does the same with the same code: queues and curbside locations are created again from their
+  settings with new links, never their tickets, check-ins or old links; the widgets show the new
+  ones; and the reconnect checklist names each queue and location whose QR code must be printed
+  again.
+
+- Content that had expired stays inactive and off the screens, and so does content whose expiry
+  passed between the export and the import. A future expiry is kept, so the item stops on time.
+- A group's or screen's zone override (one zone playing another playlist) points at the imported
+  group or screen, zone and playlist. A row naming anything the file does not import is dropped.
+
+- A playlist that was published is published again as it was, so a player paired into an imported
+  screen plays at once. Edits that were not published yet arrive as the playlist's draft, and a
+  playlist nested in another one plays its published version there too, never its draft. An export
+  from an older version has no published version; its playlists arrive as drafts, and the import
+  notes say to publish them.
+- A data source keeps its short name (the `{{ds:name.field}}` the slides use) when it is free in the
+  workspace. Otherwise it gets a new one, and the imported slides and widgets follow it.
+- Passwords, tokens and keys of data sources are never in the file (the same rule as below),
+  including those typed into the source's address: a query or fragment parameter with a secret-like
+  name (`api_key`, `apikey`, `key`, `token`, `access_token`, `secret`, `password`, `sig`,
+  `signature`, `auth` and other credential-looking names, in any letter case) is kept with an empty
+  value (`?api_key=`), and a `user:password@` before the host is removed. Other parameters
+  (`?city=London`) stay. A source that had any of them is imported with the status "enter the
+  credentials again"; one that never had any (a public REST address, authentication "none") is
+  imported ready to sync.
+- Each playlist item keeps its own settings: its play window (from, until), on or off, its
+  data-source or tag condition, weight, mute, fit, proof-of-play logging, "play every N seconds",
+  play to end, transparent background and its daypart blocks. A value a hand-edited file gets wrong
+  is dropped (the item keeps the default) and counted as `item_settings_dropped`.
+- A screen group keeps its default playlist (mapped to the imported copy), its priority, its sync
+  and reboot settings and its OS update policy (automatic installs only when a workspace admin
+  imports; otherwise "notify"). A sync leader is kept when it is one of the group's imported screens.
+  A layout keeps its main zone, and a playlist its background colour and default zone. Audience
+  counting is never switched on by an import: it is an organization admin's choice on each server.
+- What head office puts on a screen (a corporate playlist placed on it, or its local slot content)
+  names head office's workspace and is not in a workspace export. The import notes name each screen
+  that played head office's playlist and what it shows here instead (its own, its group's or its
+  wall's playlist, or nothing until you assign one).
+
+A workspace restored with **Settings → Import data** brings its screens back as screens **waiting for a
+player**: their name, tags, playlist, zone overrides, video wall position, groups and schedules are there, but no player
+is attached (tokens never leave a server). Start a player, then in **Screens** choose **Add screen**,
+type the code the player shows and pick the screen under **Takes the place of** (or use **Pair a
+player** on the waiting screen's card; a video wall's waiting panels have it on the wall's card). In
+Simple view the screen reads **Waiting for a player** with the same **Pair a player** button, and
+**Add a screen** offers **Takes the place of** on its pairing step. Everything the waiting screen held moves onto the new player,
+which keeps its own identity. The API is `POST /api/provision/pair` with `replaces_device_id`.
+
 Categories: organization, members, content, playlists, schedules, layouts, signs, widgets, data
 sources, devices, alerts, automation, integrations, settings, history, proof of play, audit and
 outbound.
@@ -226,7 +303,11 @@ table therefore cannot be left out of the export by accident.
 - Columns whose names look like credentials are dropped. This uses the same rule mesh replication
   and MCP use (`lib/secret-names.js`).
 - The mesh replication blocklist also applies.
-- In JSON settings, encrypted values and keys with secret-looking names are removed.
+- In JSON settings, encrypted values and keys with secret-looking names are removed. In a data
+  source's settings, secrets inside addresses are removed too (secret-named query and fragment
+  parameters are emptied, `user:password@` is dropped), and the restore asks for them again. Mesh
+  replication applies the same rule to data sources; a widget's or kiosk page's address is copied
+  to a replica as it is, because the screens it serves open that address themselves.
 
 **Checkable on its own (3.0).** `manifest.json` lists the SHA-256 and size of every other file in the
 zip (`integrity.entries`), and the download sends the whole archive's SHA-256 (`X-Export-SHA256`) and

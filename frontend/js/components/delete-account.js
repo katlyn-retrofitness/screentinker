@@ -15,6 +15,7 @@ import { api } from '../api.js';
 import { t } from '../i18n.js';
 import { esc, inManagerApp } from '../utils.js';
 import { openModal } from './corporate-ui.js';
+import { confirmDialog } from './library/dialog.js';
 
 const RETURN_KEY = 'st_return_route';
 const RETURN_TTL_MS = 15 * 60 * 1000;
@@ -127,13 +128,13 @@ async function mountHandOver(el, info) {
     btn.addEventListener('click', async () => {
       const sel = row.querySelector('[data-handover-to]');
       const who = sel.options[sel.selectedIndex].textContent;
-      if (!confirm(t('account_delete.handover.confirm', { org: org.name, who }))) return;
+      if (!(await confirmDialog({ message: t('account_delete.handover.confirm', { org: org.name, who }), danger: true }))) return;
       btn.disabled = true; msg.textContent = '';
       try {
         let r = await call('POST', `/organizations/${encodeURIComponent(org.id)}/ownership`, { user_id: sel.value });
         // While the person pays, the plan is the owner's: the server says what would change first.
         if (r.status === 409 && r.data.code === 'PLAN_FOLLOWS_OWNER') {
-          if (!confirm(r.data.error + '\n\n' + t('account_delete.handover.confirm_plan'))) { btn.disabled = false; return; }
+          if (!(await confirmDialog({ message: r.data.error + '\n\n' + t('account_delete.handover.confirm_plan'), danger: true }))) { btn.disabled = false; return; }
           r = await call('POST', `/organizations/${encodeURIComponent(org.id)}/ownership`, { user_id: sel.value, acknowledge_plan_change: true });
         }
         if (r.status !== 200) { msg.textContent = r.data.error || t('account_delete.handover.failed'); btn.disabled = false; return; }
@@ -147,10 +148,18 @@ async function mountHandOver(el, info) {
 function signInAgain(info) {
   const here = DELETE_ACCOUNT_ROUTES.includes(window.location.hash) ? window.location.hash : '#/delete-account';
   stashReturnRoute(here);
+  signOutToSignIn(info.reauth && info.reauth.sso_start);
+}
+
+/**
+ * Sign out here and start a fresh sign-in (through `ssoStart` when the account signs in with single
+ * sign-on), for the actions that need a recent sign-in (checkPresence on the server).
+ */
+export function signOutToSignIn(ssoStart) {
   // Signed out locally first: the login page only finishes a sign-in for a browser with no session.
   localStorage.removeItem('token');
   localStorage.removeItem('user');
-  const start = info.reauth && info.reauth.sso_start;
+  const start = ssoStart;
   const bridge = window.STManager;
   if (start && inManagerApp() && bridge && typeof bridge.startSso === 'function') { bridge.startSso(start); return; }
   if (start) { window.location.assign(start); return; }

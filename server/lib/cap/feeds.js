@@ -40,6 +40,7 @@ let timer = null;
 const polling = new Set();      // feed ids with a poll in flight
 const liveSig = new Map();      // feed id -> signature of its live alert set ('' = none)
 const liveInfo = new Map();     // feed id -> Map(alert key -> summary), for raised/cleared events
+const pendingAt = new Map();    // feed id -> epoch s when its next scheduled alert starts (nextStart)
 let restoring = false;          // start(): re-deriving what was live is not news
 let clock = () => Math.floor(Date.now() / 1000);
 let testFetcher = null;   // in-process tests only (_setFetcher); never set by a request
@@ -50,6 +51,7 @@ function normaliseInput(body, existing = null) {
   const b = body || {};
   const out = {};
   if (b.name !== undefined || !existing) {
+    if (require('../api-errors').notTextField(b, ['name'])) return { error: 'name must be text', field: 'name' };
     const name = String(b.name || '').trim().slice(0, 120);
     if (!name) return { error: 'name required' };
     out.name = name;
@@ -124,6 +126,22 @@ function scopesOf(db, feedId) {
 }
 
 /** Every screen a feed reaches. Wall members included: the wall shows the card across itself. */
+/*
+ * ⚠️ AN ALERT COVERS A WHOLE VIDEO WALL (QA regression-p3-1). A panel plays the wall's canvas, so an
+ * alert on one panel was laid out across the whole wall and that panel showed only its slice of the
+ * card, cut at the seam, while the others kept playing. A wall switches as one (the rule overrides
+ * follow, lib/automation/overrides.js wholeWalls), and an alert is never left out, so a scope that
+ * reaches any panel of a wall reaches every panel of it: the card spans the wall.
+ */
+function withWholeWalls(db, ids, workspaceId) {
+  const walls = new Set();
+  const wallOf = db.prepare('SELECT wall_id FROM devices WHERE id = ?');
+  for (const id of ids) { const w = (wallOf.get(id) || {}).wall_id; if (w) walls.add(w); }
+  const panels = db.prepare('SELECT id FROM devices WHERE wall_id = ? AND workspace_id = ?');
+  for (const w of walls) for (const p of panels.all(w, workspaceId)) ids.add(p.id);
+  return ids;
+}
+
 function devicesInScope(db, feed) {
   const ids = new Set();
   for (const s of scopesOf(db, feed.id)) {
@@ -136,15 +154,19 @@ function devicesInScope(db, feed) {
       if (db.prepare('SELECT 1 FROM devices WHERE id = ? AND workspace_id = ?').get(s.scope_id, feed.workspace_id)) ids.add(s.scope_id);
     }
   }
-  return [...ids];
+  return [...withWholeWalls(db, ids, feed.workspace_id)];
 }
 
+/** Is this screen in the feed's scope: itself, or (a wall panel) any panel of its wall (see withWholeWalls). */
 function inScope(db, feed, deviceId) {
-  return !!db.prepare(`SELECT 1 FROM cap_feed_scopes s WHERE s.feed_id = ? AND (
+  return !!db.prepare(`WITH me(id) AS (
+      SELECT ? UNION SELECT p.id FROM devices d JOIN devices p ON p.wall_id = d.wall_id AND p.workspace_id = d.workspace_id
+       WHERE d.id = ? AND d.wall_id IS NOT NULL)
+    SELECT 1 FROM cap_feed_scopes s WHERE s.feed_id = ? AND (
       s.scope_kind = 'workspace'
-      OR (s.scope_kind = 'device' AND s.scope_id = ?)
-      OR (s.scope_kind = 'group' AND EXISTS (SELECT 1 FROM device_group_members m WHERE m.group_id = s.scope_id AND m.device_id = ?))
-    )`).get(feed.id, deviceId, deviceId);
+      OR (s.scope_kind = 'device' AND s.scope_id IN (SELECT id FROM me))
+      OR (s.scope_kind = 'group' AND EXISTS (SELECT 1 FROM device_group_members m WHERE m.group_id = s.scope_id AND m.device_id IN (SELECT id FROM me)))
+    )`).get(deviceId, deviceId, feed.id);
 }
 
 /* ============================== the hidden card widget ============================== */
@@ -171,14 +193,37 @@ function parseEvents(feed) {
   try { const v = JSON.parse(feed.events || '[]'); return Array.isArray(v) ? v : []; } catch { return []; }
 }
 
+/*
+ * When the alert starts, in epoch seconds, or null for "as soon as it is here".
+ *
+ * Only an <effective> later than <sent> is a real schedule. An alert is sent when it is issued, so
+ * a <sent> in the future (with no later <effective>) is the sender's clock running fast, not a
+ * plan: a sender 20 s fast used to have its alert held back, and a push-mode feed was never looked
+ * at again, so it never showed while the hook said "raised" (regression-2).
+ */
+function startOf(a) {
+  const effective = Date.parse((a && a.effective) || '') / 1000;
+  const sent = Date.parse((a && a.sent) || '') / 1000;
+  if (Number.isFinite(effective) && (!Number.isFinite(sent) || effective > sent)) return effective;
+  return null;
+}
+
 function isLive(a, now) {
   if (!a || a.status !== 'Actual' || a.msgType === 'Cancel') return false;
-  const start = Date.parse(a.effective || a.sent || '') / 1000;
-  if (Number.isFinite(start) && start > now) return false;
+  const start = startOf(a);
+  if (start !== null && start > now) return false;
   const sent = Date.parse(a.sent || '') / 1000;
   const end = a.expires ? Date.parse(a.expires) / 1000 : (Number.isFinite(sent) ? sent + DEFAULT_TTL_SEC : NaN);
   if (!Number.isFinite(end)) return false;    // no time at all: nothing says it is current
   return end > now;
+}
+
+/** An <expires> at or before its own <effective>: isLive() is never true for it, at any time. */
+function neverShows(a) {
+  const start = startOf(a);
+  if (start === null || !a || !a.expires) return false;
+  const end = Date.parse(a.expires) / 1000;
+  return Number.isFinite(end) && end <= start;
 }
 
 /** Past its own end (expires, or 24 h after sent). Not-yet-effective is not expired. */
@@ -210,6 +255,23 @@ function liveAlerts(db, feed, now = clock()) {
     if (isLive(a, now) && matchesFilters(feed, a)) out.push(a);
   }
   return out.sort((x, y) => (SEVERITY_RANK[y.severity] - SEVERITY_RANK[x.severity]) || String(y.sent).localeCompare(String(x.sent)));
+}
+
+/**
+ * The earliest start of an alert on this feed that is not live yet but will be (scheduled, not
+ * expired, passes the filters), or null. tick() looks at the feed again then, so an alert with a
+ * future <effective> goes up on time even on a push-mode feed nobody polls.
+ */
+function nextStart(db, feed, now = clock()) {
+  const rows = db.prepare('SELECT data FROM cap_alerts WHERE feed_id = ? AND in_feed = 1 AND ended = 0').all(feed.id);
+  let next = null;
+  for (const r of rows) {
+    let a; try { a = JSON.parse(r.data); } catch { continue; }
+    if (!a || a.status !== 'Actual' || a.msgType === 'Cancel' || hasExpired(a, now) || neverShows(a) || !matchesFilters(feed, a)) continue;
+    const start = startOf(a);
+    if (start !== null && start > now && (next === null || start < next)) next = start;
+  }
+  return next;
 }
 
 /* ============================== polling ============================== */
@@ -317,6 +379,8 @@ function refresh(db, feedId, { extraDevices = [], force = false } = {}) {
   const live = feed && feed.enabled ? liveAlerts(db, feed) : [];
   const sig = live.map((a) => `${alertKey(a)}@${a.sent}`).join('\n');
   if (sig) liveSig.set(feedId, sig); else liveSig.delete(feedId);
+  const next = feed && feed.enabled ? nextStart(db, feed) : null;
+  if (next !== null) pendingAt.set(feedId, next); else pendingAt.delete(feedId);
   announce(db, feed, feedId, live);
   if (sig === before && !force) { if (extraDevices.length) pushTo(extraDevices); return false; }
   if (feed) bumpWidget(db, feed);
@@ -336,7 +400,9 @@ function refresh(db, feedId, { extraDevices = [], force = false } = {}) {
 function announce(db, feed, feedId, live) {
   const prev = liveInfo.get(feedId) || new Map();
   const next = new Map(live.map((a) => [alertKey(a), {
-    alert_id: a.identifier, event: a.event, headline: a.headline, severity: a.severity, area: a.areaDesc, expires: a.expires,
+    // The CAP alert's own <event> ("Fire alarm") goes in alert_event: `event` is the event TYPE in
+    // every automation body (lib/automation/events.js present()).
+    alert_id: a.identifier, alert_event: a.event, headline: a.headline, severity: a.severity, area: a.areaDesc, expires: a.expires,
   }]));
   if (next.size) liveInfo.set(feedId, next); else liveInfo.delete(feedId);
   if (restoring || !feed) return;
@@ -393,6 +459,11 @@ function applyPush(db, feed, alerts, now = clock()) {
       if (isEnd) { if (prior && !prior.ended) ended.push(key); continue; }
       let priorExpired = false;
       if (prior && !prior.ended) { try { priorExpired = hasExpired(JSON.parse(prior.data), now); } catch { priorExpired = false; } }
+      // Already past its expiry on arrival: kept (a later Update can still reference it) but nothing is
+      // on a screen, so it is not reported as raised.
+      if (hasExpired(a, now)) continue;
+      // Ends before it starts (expires <= effective): it will never be on a screen either.
+      if (neverShows(a)) continue;
       if (!prior || prior.ended === ENDED_CLEARED || priorExpired) raised.push(key);
     }
     db.prepare('DELETE FROM cap_alerts WHERE feed_id = ? AND ended != 0 AND last_seen < ?').run(feed.id, now - 7 * 86400);
@@ -439,11 +510,19 @@ function overrideFor(db, deviceId) {
  * alerts (lib/corporate/emergency-live.js) flag their items the same way. See
  * docs/player-parity.md, "Emergency alerts cut in".
  */
-function cardItem(feed) {
+function cardItem(feed, alerts) {
+  /*
+   * alert_headline: the headline of the alert the card shows first (alerts arrive sorted most severe
+   * first, see liveAlerts), so a play row reads "Emergency alert: <headline>" instead of the feed or
+   * hook name. Every player names the card from it when it is set, else from widget_name (QA pass 7).
+   */
+  const top = Array.isArray(alerts) && alerts[0] ? alerts[0] : null;
+  const headline = top && typeof top.headline === 'string' ? top.headline.trim().slice(0, 200) : '';
   return {
     content_id: null, widget_id: feed.widget_id, child_playlist_id: null, zone_id: null, sort_order: 0,
     duration_sec: 60, muted: 1, filename: null, mime_type: null, remote_url: null,
     widget_name: `Emergency alert: ${feed.name}`, widget_type: 'cap_alert', widget_config: null, widget_rev: null,
+    alert_headline: headline || null,
     interrupt: true,
   };
 }
@@ -459,8 +538,11 @@ function tick(db) {
       pollFeed(db, f).catch((e) => console.warn(`[cap] poll ${f.id} failed: ${e && e.message}`));
     }
   }
-  // Expiry with nobody polling: a live set can shrink on the clock alone.
-  for (const id of [...liveSig.keys()]) { try { refresh(db, id); } catch (_) { /* next tick */ } }
+  // Expiry with nobody polling: a live set can shrink on the clock alone. And it can grow on the
+  // clock alone: a scheduled alert (pendingAt) goes up when its <effective> time comes.
+  const due = new Set(liveSig.keys());
+  for (const [id, at] of pendingAt) if (at <= now) due.add(id);
+  for (const id of due) { try { refresh(db, id); } catch (_) { /* next tick */ } }
 }
 
 function start(ioRef) {
@@ -476,14 +558,14 @@ function start(ioRef) {
 }
 
 function _setClock(fn) { clock = fn || (() => Math.floor(Date.now() / 1000)); }
-function _reset() { liveSig.clear(); liveInfo.clear(); polling.clear(); }
+function _reset() { liveSig.clear(); liveInfo.clear(); pendingAt.clear(); polling.clear(); }
 function _setFetcher(fn) { testFetcher = fn || null; }
 function _setIo(ref) { io = ref || null; }
 
 module.exports = {
   normaliseInput, validateScopes, setScopes, scopesOf, devicesInScope, inScope,
   ensureWidget, liveAlerts, applyPoll, applyPush, endPushed, fetchFeed, pollFeed, refresh, overrideFor, cardItem, describeError,
-  isLive, matchesFilters, start, tick, severityOf, MIN_POLL, MAX_POLL, DEFAULT_POLL,
+  isLive, startOf, neverShows, nextStart, matchesFilters, start, tick, severityOf, MIN_POLL, MAX_POLL, DEFAULT_POLL,
   now: () => clock(),
   _setClock, _reset, _setFetcher, _setIo,
 };

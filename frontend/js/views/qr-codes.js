@@ -3,6 +3,8 @@ import { showToast } from '../components/toast.js';
 import { esc, canWrite, readOnlyNote } from '../utils.js';
 import { t, tn } from '../i18n.js';
 import { isPrivateHost } from '../components/private-host.js';
+import { confirmDialog } from '../components/library/dialog.js';
+import { dismissable } from '../components/transient-overlay.js';
 
 /*
  * QR codes — tracked short links (server: lib/qr-links.js). The short address is this dashboard's
@@ -55,7 +57,7 @@ export async function render(app) {
     });
     el.querySelector('[data-act="edit"]').addEventListener('click', () => openForm(app, l));
     el.querySelector('[data-act="del"]').addEventListener('click', async () => {
-      if (!confirm(t('qr.confirm_delete', { name: l.name }))) return;
+      if (!(await confirmDialog({ message: t('qr.confirm_delete', { name: l.name }), danger: true }))) return;
       try { await api.delete(`/qr-links/${l.id}`); render(app); } catch (e) { showToast(e.message, 'error'); }
     });
     el.querySelector('[data-act="svg"]').addEventListener('click', async () => {
@@ -95,6 +97,7 @@ function openForm(app, l) {
       <button class="btn btn-primary" id="qrSave">${esc(t('common.save'))}</button></div></div>`;
   document.body.appendChild(overlay);
   const $ = (id) => overlay.querySelector('#' + id);
+  dismissable(overlay, () => overlay.remove());
   $('qrCancel').addEventListener('click', () => overlay.remove());
   $('qrSave').addEventListener('click', async () => {
     const body = { name: $('qrName').value.trim(), target_url: $('qrTarget').value.trim() };

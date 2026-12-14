@@ -15,8 +15,9 @@ import { esc, hydrateAuthImages } from '../../utils.js';
 import { t } from '../../i18n.js';
 import { showToast } from '../toast.js';
 import { confirmDialog, focusables } from './dialog.js';
+import { confirmTagRemoval } from './tag-usage.js';
 import { openMenu } from './menu.js';
-import { typeOf, statusOf, durationOf, dimensionsOf, formatSize, sourceOf, isStoredFile, isHeic, BUNDLE_MIME, typeIcon } from './content-meta.js';
+import { typeOf, statusOf, durationOf, dimensionsOf, formatSize, sourceOf, isStoredFile, isHeic, convertedCodecHint, BUNDLE_MIME, typeIcon } from './content-meta.js';
 import { creditLine } from '../stock-picker.js';
 
 const NARROW = '(max-width: 1100px)';
@@ -154,6 +155,7 @@ export function createInspector(host, opts) {
         ${c.has_draft ? `<p class="lib-field-help">${esc(t('library.inspector.review_note'))}</p>` : ''}
         ${c.sync_problem ? `<p class="lib-field-help">${esc(t('library.inspector.attention_note'))}</p>` : ''}
         ${isHeic(c) ? `<p class="lib-field-help lib-heic-note">${esc(t('library.heic.hint'))}</p>` : ''}
+        ${convertedCodecHint(c) ? `<p class="lib-field-help lib-heic-note">${esc(convertedCodecHint(c))}</p>` : ''}
         <form class="lib-insp-form" data-form novalidate>
           <div class="lib-field">
             <label for="libInspName">${esc(t('library.inspector.name'))}</label>
@@ -205,8 +207,11 @@ export function createInspector(host, opts) {
 
   async function loadImageAsVideoStatus(c, requestId) {
     const box = () => host.querySelector('[data-image-as-video-status]');
-    const show = (status) => {
-      if (requestId !== imageStatusReq || !box() || !item || item.id !== c.id) return;
+    // st: the server's describe() ({ status, error }), or null when the status could not be read.
+    const show = (st) => {
+      const el = box();
+      if (requestId !== imageStatusReq || !el || !item || item.id !== c.id) return;
+      const status = st?.status;
       const message = {
         ready: t('content.image_as_video.ready'),
         preparing: t('content.image_as_video.preparing'),
@@ -214,13 +219,34 @@ export function createInspector(host, opts) {
         ineligible: t('content.image_as_video.ineligible'),
         unavailable: t('content.image_as_video.unavailable'),
       }[status] || t('content.image_as_video.unavailable');
-      box().textContent = message;
+      el.textContent = message;
+      // A failed conversion: say why, and offer to queue it again once the cause is fixed (more
+      // memory on the server, a renewed allowance). textContent only: the reason is server text.
+      if (status !== 'unavailable') return;
+      if (st.error) {
+        const why = document.createElement('div');
+        why.style.cssText = 'color:var(--text-muted);font-size:12px;margin-top:2px';
+        why.textContent = st.error;
+        el.appendChild(why);
+      }
+      if (!opts.canWrite()) return;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-secondary btn-sm';
+      btn.style.marginTop = '4px';
+      btn.textContent = t('content.image_as_video.retry');
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        try { show(await api.retryContentImageAsVideo(c.id)); }
+        catch (err) { showToast(err.message, 'error'); btn.disabled = false; }
+      });
+      el.appendChild(document.createElement('br'));
+      el.appendChild(btn);
     };
     try {
-      const status = await api.getContentImageAsVideoStatus(c.id);
-      show(status?.status);
+      show(await api.getContentImageAsVideoStatus(c.id));
     } catch (_) {
-      show('unavailable');
+      show(null);
     }
   }
 
@@ -326,6 +352,9 @@ export function createInspector(host, opts) {
     }
     if ((draft.folder_id || '') !== (item.folder_id || '')) data.folder_id = draft.folder_id || null;
     if (draft.tags.join('\0') !== (item.tags || []).join('\0')) data.tags = draft.tags;
+    // QA pass 9: a removed tag that a smart playlist chooses by is named first (tag-usage.js).
+    const removedTags = data.tags ? (item.tags || []).filter((tg) => !draft.tags.includes(tg)) : [];
+    if (removedTags.length && !(await confirmTagRemoval(removedTags))) return;
     const btn = host.querySelector('[data-act="save"]');
     btn.disabled = true;
     try {
