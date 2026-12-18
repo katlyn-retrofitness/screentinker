@@ -12,6 +12,7 @@
 const under = (base) => (h) => h === base || h.startsWith(base + '/') || h.startsWith(base + '?');
 const ROUTES = {
   dashboard: (h) => h === '' || h === '#' || h === '#/' || under('#/screens')(h) || h.startsWith('#/device/') || under('#/add-screen')(h),
+  clubs: (h) => h === '#/clubs',
   mixer: (h) => h === '#/mixer' || h.startsWith('#/mixer/'),
   walls: (h) => h === '#/walls' || h.startsWith('#/wall/'),
   'site-caches': under('#/site-caches'),
@@ -65,7 +66,7 @@ export function settingsAccountOnly(user) {
 
 // Where a person lands when their home (the Screens page) is hidden: the first of these they can see.
 const FALLBACK_HOMES = [
-  ['content', '#/content'], ['playlists', '#/playlists'], ['slides', '#/slides'], ['schedule', '#/schedule'],
+  ['clubs', '#/clubs'], ['content', '#/content'], ['playlists', '#/playlists'], ['slides', '#/slides'], ['schedule', '#/schedule'],
   ['layouts', '#/layouts'], ['templates', '#/templates'], ['widgets', '#/widgets'], ['reports', '#/reports'],
 ];
 

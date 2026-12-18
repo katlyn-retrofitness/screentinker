@@ -61,6 +61,7 @@ const CORE_PAGES = Object.freeze({
       '/api/device-endpoints', '/api/device-wifi', '/api/device-led', '/api/provision', '/api/screen-verification',
       '/api/screen-share'],
   },
+  clubs: { api: ['/api/clubs'], write: ['/api/clubs'] },
   walls: { api: [], write: ['/api/walls'] },           // /api/walls is also read by Schedule and the layout editor
   'site-caches': { api: ['/api/site-caches'], write: ['/api/site-caches'] },
   mixer: { api: ['/api/mixer', '/api/stream-out'], write: ['/api/mixer', '/api/stream-out'] },

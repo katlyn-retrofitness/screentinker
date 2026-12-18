@@ -477,6 +477,13 @@ export const api = {
 
   // Devices
   getDevices: () => request('/devices'),
+  getClubs: () => request('/clubs'),
+  getClubAndroidDevices: () => request('/clubs/android-devices'),
+  createClub: (body) => request('/clubs', { method: 'POST', body: JSON.stringify(body) }),
+  updateClub: (id, body) => request(`/clubs/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(body) }),
+  assignClubDevices: (clubId, deviceIds) => request(`/clubs/${encodeURIComponent(clubId)}/devices`, { method: 'PUT', body: JSON.stringify({ device_ids: deviceIds }) }),
+  assignClubDevice: (clubId, deviceId) => request(`/clubs/${encodeURIComponent(clubId)}/devices/${encodeURIComponent(deviceId)}`, { method: 'PUT', body: '{}' }),
+  unassignClubDevice: (clubId, deviceId) => request(`/clubs/${encodeURIComponent(clubId)}/devices/${encodeURIComponent(deviceId)}`, { method: 'DELETE' }),
   getDeviceLive: (id) => request(`/devices/${id}/live`),
   // #go2rtc: public status carries features.live_video (the server master switch) so the UI
   // only offers the live-video toggles when the server actually supports them.

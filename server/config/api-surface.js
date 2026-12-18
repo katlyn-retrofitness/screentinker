@@ -139,6 +139,8 @@ const JWT_ONLY_ROUTERS = [
    * group's policy on /api/devices and /api/groups, with the 'full' scope.
    */
   { path: '/api/os-updates', mod: './routes/os-updates', tenancy: true },
+  // Club folders are a dashboard-only organizational layer for registered Android players.
+  { path: '/api/clubs',      mod: './routes/clubs',      tenancy: true },
   /*
    * Member groups that hide dashboard pages (routes/member-groups.js, lib/page-access.js): who in this
    * workspace is limited to what. JWT-only: it is about people, and workspace admins manage it.

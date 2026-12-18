@@ -3625,3 +3625,38 @@ html:not(.has-broadcast) [data-broadcast-only] { display: none !important; }
   .sd-editor-grid { grid-template-columns: 42px minmax(0, 1fr) !important; }
   .sd-editor-grid > :nth-child(3) { grid-column: 1 / -1; }
 }
+
+/* Club folders (views/club-explorer.js). */
+.club-explorer { min-width: 0; }
+.club-explorer .page-header { margin-bottom: 12px; }
+.club-folder { padding: 0; margin-bottom: 10px; overflow: hidden; }
+.club-folder-header { display: flex; align-items: center; gap: 12px; padding: 12px 14px; flex-wrap: wrap; }
+.club-folder-toggle { display: inline-flex; align-items: center; gap: 9px; min-width: 0; padding: 0; border: 0; background: none; color: var(--text-primary); font: inherit; text-align: left; cursor: pointer; }
+.club-folder-toggle > strong { overflow: hidden; text-overflow: ellipsis; }
+.club-folder-number, .club-folder-summary { color: var(--text-muted); font-size: 12px; }
+.club-folder-summary { margin-left: auto; }
+.club-folder-actions { display: flex; align-items: center; gap: 6px; }
+.club-folder-content { padding: 0 14px 14px; }
+.club-device-table { width: 100%; min-width: 1000px; border-collapse: collapse; font-size: 13px; }
+.club-device-table th, .club-device-table td { padding: 9px 10px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: middle; }
+.club-device-table th { color: var(--text-muted); font-size: 11px; font-weight: 600; white-space: nowrap; }
+.club-device-table tbody tr:last-child td { border-bottom: 0; }
+.club-device-table a { color: var(--accent); text-decoration: none; }
+.club-device-table a:hover { text-decoration: underline; }
+.club-device-table select { max-width: 220px; }
+.club-device-id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+.club-search { flex: 1 1 260px; max-width: 520px; }
+.club-add-screen-list { max-height: min(55vh, 480px); overflow-y: auto; margin-top: 10px; border: 1px solid var(--border); border-radius: var(--radius); }
+.club-add-screen { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-bottom: 1px solid var(--border); cursor: pointer; }
+.club-add-screen:last-of-type { border-bottom: 0; }
+.club-add-screen input { flex: 0 0 auto; }
+.club-add-screen-details { display: flex; flex: 1 1 auto; min-width: 0; flex-direction: column; gap: 3px; }
+.club-add-screen-details span { overflow: hidden; color: var(--text-muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.club-add-screen-list > .text-muted { padding: 12px; }
+.club-add-screen-empty { margin: 0; }
+.page-toolbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+@media (max-width: 640px) {
+  .club-folder-header { gap: 8px; }
+  .club-folder-summary { margin-left: 37px; }
+  .club-folder-actions { margin-left: 37px; }
+}

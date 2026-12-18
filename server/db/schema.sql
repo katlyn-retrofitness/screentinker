@@ -404,6 +404,27 @@ CREATE TABLE IF NOT EXISTS device_group_members (
     PRIMARY KEY (device_id, group_id)
 );
 
+-- Club folders organize Android devices without affecting device groups or playback.
+CREATE TABLE IF NOT EXISTS clubs (
+    id              TEXT PRIMARY KEY,
+    workspace_id    TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    name            TEXT NOT NULL,
+    club_number     TEXT NOT NULL,
+    created_at      INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+    updated_at      INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_clubs_workspace_number
+    ON clubs(workspace_id, club_number COLLATE NOCASE);
+
+CREATE TABLE IF NOT EXISTS club_devices (
+    device_id       TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+    club_id         TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+    created_at      INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_club_devices_club ON club_devices(club_id);
+
 -- ===================== PLAYLISTS =====================
 
 CREATE TABLE IF NOT EXISTS playlists (

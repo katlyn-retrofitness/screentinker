@@ -1,6 +1,7 @@
 import { connectSocket, on as onSocket } from './socket.js';
 import { applyAccountPrefs } from './lib/account-prefs.js';
 import * as dashboard from './views/dashboard.js';
+import * as clubExplorer from './views/club-explorer.js';
 import * as deviceDetail from './views/device-detail.js';
 import * as contentLibrary from './views/content-library.js';
 import * as settings from './views/settings.js';
@@ -274,6 +275,7 @@ function consumePendingInviteToast() {
 // Map nav-link data-view to its translation key.
 const NAV_LABEL_KEYS = {
   dashboard: 'nav.displays',
+  clubs: 'nav.clubs',
   content: 'nav.content',
   playlists: 'nav.playlists',
   layouts: 'nav.layouts',
@@ -819,6 +821,7 @@ function route() {
       if (section && link.dataset.view === 'bc-' + section) link.classList.add('active');
     }
     else if (hash === '#/site-caches' && link.dataset.view === 'site-caches') link.classList.add('active');
+    else if (hash === '#/clubs' && link.dataset.view === 'clubs') link.classList.add('active');
     else if (hash === '#/reports' && link.dataset.view === 'reports') link.classList.add('active');
     else if (hash === '#/audience' && link.dataset.view === 'audience') link.classList.add('active');
     else if ((hash === '#/experiments' || hash.startsWith('#/experiments/')) && link.dataset.view === 'experiments') link.classList.add('active');
@@ -855,6 +858,9 @@ function route() {
   } else if (hash === '#/screens') {
     currentView = dashboard;
     dashboard.render(app);
+  } else if (hash === '#/clubs') {
+    currentView = clubExplorer;
+    clubExplorer.render(app);
   } else if (hash === '#/' || hash === '#' || hash === '') {
     currentView = dashboard;
     dashboard.render(app);
